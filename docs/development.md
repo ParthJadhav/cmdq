@@ -68,7 +68,9 @@ The shell matrix uses isolated homes and temporary files, and models terminal
 replies. Missing shells can be skipped unless `CMDQ_REQUIRE_SHELL_MATRIX=1` is
 set. Install dependencies from `.github/actions/test-dependencies/action.yml`;
 the suite uses bash, zsh, fish and interactive programs including Vim, less and
-tmux. Binary smoke, path-A smoke and shell matrix honor
+tmux. That action uses apt on Linux, Homebrew on Apple Silicon and prebuilt
+MacPorts archives on Intel Macs, where Homebrew would build from source.
+`tests/test_dependencies.rs` checks the macOS steps. Binary smoke, path-A smoke and shell matrix honor
 `CMDQ_TEST_BINARY=/absolute/path/to/cmdq` when validating an installed or packaged
 binary. `tests/common/mod.rs` selects that binary; local tests otherwise use
 Cargo's freshly built executable.

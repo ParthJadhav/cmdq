@@ -2585,10 +2585,12 @@ fn binary_auto_installs_zsh_integration_for_clean_home() {
 fn binary_auto_installs_fish_integration_for_clean_home() {
     let Some(fish) = find_shell(&[
         "/opt/homebrew/bin/fish",
+        "/opt/local/bin/fish",
         "/usr/local/bin/fish",
         "/usr/bin/fish",
         "/bin/fish",
     ]) else {
+        skip_missing("fish");
         return;
     };
     let bin = cmdq_binary_path();
@@ -3260,6 +3262,7 @@ fn assert_queued_command_uses_full_height(bashrc: &str) {
 #[test]
 fn binary_queue_flow_works_inside_tmux_when_available() {
     if Command::new("tmux").arg("-V").output().is_err() {
+        skip_missing("tmux");
         return;
     }
     let bin = cmdq_binary_path();
@@ -3415,6 +3418,15 @@ fn find_shell<'a>(candidates: &'a [&'a str]) -> Option<&'a str> {
         .iter()
         .copied()
         .find(|path| std::path::Path::new(path).exists())
+}
+
+/// CI requires every program, so a missing one fails there instead of skipping.
+fn skip_missing(program: &str) {
+    assert!(
+        std::env::var_os("CMDQ_REQUIRE_SHELL_MATRIX").is_none(),
+        "required program missing: {program}"
+    );
+    eprintln!("skipping unavailable program: {program}");
 }
 
 fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
