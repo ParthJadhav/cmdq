@@ -2589,7 +2589,13 @@ fn binary_auto_installs_fish_integration_for_clean_home() {
         "/usr/local/bin/fish",
         "/usr/bin/fish",
         "/bin/fish",
-    ]) else {
+    ])
+    .map(std::path::PathBuf::from)
+    .or_else(|| {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|dir| dir.join("fish"))
+            .find(|path| path.is_file())
+    }) else {
         skip_missing("fish");
         return;
     };

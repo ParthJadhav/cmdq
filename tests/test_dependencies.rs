@@ -40,6 +40,13 @@ fn homebrew_installs_only_on_apple_silicon() {
         condition(brew[0]),
         "runner.os == 'macOS' && runner.arch == 'ARM64'"
     );
+    assert!(
+        brew[0]
+            .lines()
+            .any(|line| line.trim() == "run: brew install fish bash tmux"),
+        "Homebrew command changed or disabled:\n{}",
+        brew[0]
+    );
 }
 
 #[test]
@@ -49,21 +56,25 @@ fn intel_macs_install_verified_prebuilt_shells() {
         .iter()
         .find(|step| condition(step) == "runner.os == 'macOS' && runner.arch == 'X64'")
         .expect("no step installs shells on Intel Macs");
-    let line = |needle: &str| {
+    // Match whole lines, so a commented-out or altered command does not count.
+    let line = |command: &str| {
         step.lines()
-            .position(|line| line.contains(needle))
-            .unwrap_or_else(|| panic!("Intel step lacks {needle:?}:\n{step}"))
+            .position(|line| line.trim() == command)
+            .unwrap_or_else(|| panic!("Intel step does not run {command:?}:\n{step}"))
     };
 
     line("set -euo pipefail");
-    let verify = line("shasum -a 256 -c");
-    let install = line("sudo installer -pkg");
+    let verify = step
+        .lines()
+        .position(|line| {
+            line.trim()
+                .strip_prefix("echo \"")
+                .and_then(|rest| rest.strip_suffix(r#"  $pkg" | shasum -a 256 -c -"#))
+                .is_some_and(|sha| sha.len() == 64 && sha.chars().all(|c| c.is_ascii_hexdigit()))
+        })
+        .unwrap_or_else(|| panic!("Intel step does not verify a pinned SHA-256:\n{step}"));
+    let install = line(r#"sudo installer -pkg "$pkg" -target /"#);
     assert!(verify < install, "checksum must be verified before install");
-    assert!(
-        step.split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|word| word.len() == 64 && word.chars().all(|c| c.is_ascii_hexdigit())),
-        "Intel step has no pinned SHA-256:\n{step}"
-    );
 
     // `-b` makes a missing archive an error instead of a source build.
     let ports: Vec<_> = step
