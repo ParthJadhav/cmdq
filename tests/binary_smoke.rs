@@ -2582,13 +2582,55 @@ fn binary_auto_installs_zsh_integration_for_clean_home() {
 }
 
 #[test]
+fn fish_lookup_rejects_files_that_cannot_run() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake = dir.path().join("fish");
+    std::fs::write(&fake, "").unwrap();
+    let accepted = [0o644, 0o755].map(|mode| {
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(mode)).unwrap();
+        is_runnable_fish(&fake)
+    });
+
+    assert_eq!(accepted, [false, false], "modes 0644 and 0755");
+}
+
+#[test]
+fn fish_lookup_accepts_wrapper_with_version_on_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let wrapper = dir.path().join("fish");
+    // Let sh write the script. If this process held it open for writing, a
+    // parallel test's fork could inherit it and make exec fail with ETXTBSY.
+    let script =
+        r##"printf '#!/bin/sh\necho "fish, version 4.0.0" >&2\n' > "$0" && chmod +x "$0""##;
+    let status = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .arg(&wrapper)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    assert!(is_runnable_fish(&wrapper));
+}
+
+#[test]
 fn binary_auto_installs_fish_integration_for_clean_home() {
-    let Some(fish) = find_shell(&[
-        "/opt/homebrew/bin/fish",
-        "/usr/local/bin/fish",
-        "/usr/bin/fish",
-        "/bin/fish",
-    ]) else {
+    let search_path = std::env::var_os("PATH").unwrap_or_default();
+    let Some(fish) = [
+        "/opt/homebrew/bin",
+        "/opt/local/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ]
+    .map(std::path::PathBuf::from)
+    .into_iter()
+    .chain(std::env::split_paths(&search_path))
+    .map(|dir| dir.join("fish"))
+    .find(|path| is_runnable_fish(path)) else {
+        skip_missing("fish");
         return;
     };
     let bin = cmdq_binary_path();
@@ -3260,6 +3302,7 @@ fn assert_queued_command_uses_full_height(bashrc: &str) {
 #[test]
 fn binary_queue_flow_works_inside_tmux_when_available() {
     if Command::new("tmux").arg("-V").output().is_err() {
+        skip_missing("tmux");
         return;
     }
     let bin = cmdq_binary_path();
@@ -3415,6 +3458,27 @@ fn find_shell<'a>(candidates: &'a [&'a str]) -> Option<&'a str> {
         .iter()
         .copied()
         .find(|path| std::path::Path::new(path).exists())
+}
+
+/// A file named fish may not be executable, or may not be fish at all.
+/// Wrappers may print the version to stderr, so either stream counts.
+fn is_runnable_fish(path: &Path) -> bool {
+    Command::new(path)
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| {
+            let text = [output.stdout, output.stderr].concat();
+            output.status.success() && String::from_utf8_lossy(&text).contains("fish")
+        })
+}
+
+/// CI requires every program, so a missing one fails there instead of skipping.
+fn skip_missing(program: &str) {
+    assert!(
+        std::env::var_os("CMDQ_REQUIRE_SHELL_MATRIX").is_none(),
+        "required program missing: {program}"
+    );
+    eprintln!("skipping unavailable program: {program}");
 }
 
 fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
