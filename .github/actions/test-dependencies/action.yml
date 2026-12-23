@@ -8,22 +8,6 @@ runs:
       shell: bash
       run: sudo apt-get update && sudo apt-get install -y zsh fish dash vim less tmux
     - name: macOS shells and programs
-      if: runner.os == 'macOS' && runner.arch == 'ARM64'
+      if: runner.os == 'macOS'
       shell: bash
       run: brew install fish bash tmux
-    # Homebrew has no bottles for Intel runners, so it would build these from
-    # source. MacPorts has archives; -b fails if one is missing, never compiles.
-    - name: Intel macOS shells and programs
-      if: runner.os == 'macOS' && runner.arch == 'X64'
-      shell: bash
-      run: |
-        set -euo pipefail
-        pkg="$RUNNER_TEMP/macports.pkg"
-        curl --retry 3 --connect-timeout 20 --max-time 120 -fsSL https://distfiles.macports.org/MacPorts/MacPorts-2.12.7-15-Sequoia.pkg -o "$pkg"
-        echo "87b2e87ed7adc4aca947b42eb7ff991614cc0edfccb486237f2bbc75f28aae63  $pkg" | shasum -a 256 -c -
-        sudo installer -pkg "$pkg" -target /
-        sudo /opt/local/bin/port -N -b install fish bash tmux
-        echo /opt/local/bin >> "$GITHUB_PATH"
-        /opt/local/bin/fish --version
-        /opt/local/bin/bash --version
-        /opt/local/bin/tmux -V
