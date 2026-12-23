@@ -1,7 +1,9 @@
 # Release testing
 
-A tag is a release candidate until its CI and artifact tests pass. The Release
-workflow calls CI on the same commit before building or publishing. Crates.io
+A tag is a release candidate until its CI and artifact tests pass. For a tag, the
+Release workflow calls CI on the same commit before building or publishing. For a
+pull request, the CI workflow runs on its own and the Release workflow skips that
+call, so the tests run once and the archive checks start right away. Crates.io
 publishing has no separate tag or manual trigger. GitHub release creation and
 Homebrew publishing require the artifact checks; crates.io runs after that gate.
 

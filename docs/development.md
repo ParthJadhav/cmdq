@@ -66,11 +66,15 @@ starting points for focused development; the release checklist defines the full 
 
 The shell matrix uses isolated homes and temporary files, and models terminal
 replies. Missing shells can be skipped unless `CMDQ_REQUIRE_SHELL_MATRIX=1` is
-set. Install dependencies from `.github/actions/test-dependencies/action.yml`;
+set. Tests that wait for the panel start with `Session::with_short_panel_delay`
+and wait `PANEL_WAIT`; binary smoke covers the default 1500 ms delay. Prefer
+polling for an expected state over a fixed wait, except to show that nothing
+changed. Install dependencies from `.github/actions/test-dependencies/action.yml`;
 the suite uses bash, zsh, fish and interactive programs including Vim, less and
 tmux. That action uses apt on Linux, Homebrew on Apple Silicon and prebuilt
 MacPorts archives on Intel Macs, where Homebrew would build from source.
-`tests/test_dependencies.rs` checks the macOS steps. Binary smoke, path-A smoke and shell matrix honor
+`tests/test_dependencies.rs` checks the macOS steps, and that the workflows run
+CI once per pull request and before every release. Binary smoke, path-A smoke and shell matrix honor
 `CMDQ_TEST_BINARY=/absolute/path/to/cmdq` when validating an installed or packaged
 binary. `tests/common/mod.rs` selects that binary; local tests otherwise use
 Cargo's freshly built executable.

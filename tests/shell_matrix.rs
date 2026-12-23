@@ -5,9 +5,18 @@ mod common;
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
+
+/// Panel delay for tests that have to wait for the panel. `binary_smoke` and
+/// `path_a_smoke` cover the 1500 ms default.
+const SHORT_PANEL_DELAY_MS: u64 = 300;
+/// Long enough for the panel to be up in a `with_short_panel_delay` session.
+const PANEL_WAIT: Duration = Duration::from_millis(SHORT_PANEL_DELAY_MS + 250);
+/// How long to watch a queue file that must not change. It has to exceed the
+/// 500 ms interval at which a session syncs its queue file.
+const UNCHANGED_WAIT: Duration = Duration::from_millis(700);
 
 fn executable(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
@@ -29,6 +38,14 @@ impl Session {
     fn new(shell: &str) -> Option<Self> {
         Self::new_with_zshrc(shell, "PROMPT='MATRIX> '\n")
     }
+    fn with_short_panel_delay(shell: &str) -> Option<Self> {
+        Self::spawn(
+            shell,
+            "PROMPT='MATRIX> '\n",
+            std::sync::Arc::new(tempfile::tempdir().unwrap()),
+            Some(SHORT_PANEL_DELAY_MS),
+        )
+    }
     fn new_with_zshrc(shell: &str, zshrc: &str) -> Option<Self> {
         Self::new_in(
             shell,
@@ -37,6 +54,14 @@ impl Session {
         )
     }
     fn new_in(shell: &str, zshrc: &str, dir: std::sync::Arc<tempfile::TempDir>) -> Option<Self> {
+        Self::spawn(shell, zshrc, dir, None)
+    }
+    fn spawn(
+        shell: &str,
+        zshrc: &str,
+        dir: std::sync::Arc<tempfile::TempDir>,
+        panel_delay_ms: Option<u64>,
+    ) -> Option<Self> {
         let Some(shell_path) = executable(shell) else {
             assert!(
                 std::env::var_os("CMDQ_REQUIRE_SHELL_MATRIX").is_none(),
@@ -84,6 +109,9 @@ impl Session {
         cmd.env("XDG_DATA_HOME", dir.path().join("data"));
         cmd.env("TERM", "xterm-256color");
         cmd.env("PS1", "MATRIX> ");
+        if let Some(delay) = panel_delay_ms {
+            cmd.env("CMDQ_PANEL_DELAY_MS", delay.to_string());
+        }
         let child = pair.slave.spawn_command(cmd).unwrap();
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().unwrap();
@@ -185,6 +213,21 @@ impl Session {
             .path()
             .join("queue.json")
     }
+    /// Wait until the queue saved at `path` is in the expected state.
+    fn expect_queue(&mut self, path: &Path, expected: impl Fn(&cmdq::queue::Queue) -> bool) {
+        let until = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < until {
+            if expected(&cmdq::queue::Queue::load_or_default(path)) {
+                return;
+            }
+            self.drain(Duration::from_millis(20));
+        }
+        panic!(
+            "unexpected saved queue: {:?}; output: {}",
+            std::fs::read_to_string(path),
+            String::from_utf8_lossy(&self.output)
+        );
+    }
     fn expect_file(&mut self, name: &str, contents: &str) {
         let until = Instant::now() + Duration::from_secs(8);
         while Instant::now() < until {
@@ -206,74 +249,71 @@ impl Drop for Session {
     }
 }
 
-#[test]
-fn simultaneous_shell_sessions_keep_queues_and_pause_state_independent() {
-    for shell in ["bash", "zsh", "fish"] {
-        let dir = std::sync::Arc::new(tempfile::tempdir().unwrap());
-        let legacy_path = dir.path().join("data/cmdq/queue.json");
-        let mut legacy = cmdq::queue::Queue::new();
-        legacy.push("printf legacy > legacy-result", false);
-        legacy.save(&legacy_path).unwrap();
-        let legacy_bytes = std::fs::read(&legacy_path).unwrap();
-        let Some(mut first) = Session::new_in(shell, "PROMPT='MATRIX> '\n", dir.clone()) else {
-            continue;
-        };
-        let first_path = first.queue_path();
-        assert!(cmdq::queue::Queue::load_or_default(&first_path).is_empty());
-        first.send(b"\x11printf first > first-result\r");
-        first.drain(Duration::from_millis(700));
-        // Clear and undo leaves the first queue paused with its command intact.
-        first.send(b"\x0b\x0b\x1bu");
-        first.drain(Duration::from_millis(700));
-        let first_saved = std::fs::read(&first_path).unwrap();
-        assert!(cmdq::queue::Queue::load_or_default(&first_path).paused);
-        assert_eq!(cmdq::queue::Queue::load_or_default(&first_path).len(), 1);
+fn simultaneous_sessions(shell: &str) {
+    let dir = std::sync::Arc::new(tempfile::tempdir().unwrap());
+    let legacy_path = dir.path().join("data/cmdq/queue.json");
+    let mut legacy = cmdq::queue::Queue::new();
+    legacy.push("printf legacy > legacy-result", false);
+    legacy.save(&legacy_path).unwrap();
+    let legacy_bytes = std::fs::read(&legacy_path).unwrap();
+    let Some(mut first) = Session::new_in(shell, "PROMPT='MATRIX> '\n", dir.clone()) else {
+        return;
+    };
+    let first_path = first.queue_path();
+    assert!(cmdq::queue::Queue::load_or_default(&first_path).is_empty());
+    first.send(b"\x11printf first > first-result\r");
+    first.expect_queue(&first_path, |queue| queue.len() == 1);
+    // Clear and undo leaves the first queue paused with its command intact.
+    first.send(b"\x0b\x0b\x1bu");
+    first.expect_queue(&first_path, |queue| queue.paused && queue.len() == 1);
+    let first_saved = std::fs::read(&first_path).unwrap();
+    assert!(cmdq::queue::Queue::load_or_default(&first_path).paused);
+    assert_eq!(cmdq::queue::Queue::load_or_default(&first_path).len(), 1);
 
-        let mut second = Session::new_in(shell, "PROMPT='MATRIX> '\n", dir.clone()).unwrap();
-        let second_path = second.queue_path();
-        assert_ne!(first_path, second_path);
-        second.drain(Duration::from_millis(700));
-        let second_queue = cmdq::queue::Queue::load_or_default(&second_path);
-        assert!(
-            second_queue.is_empty(),
-            "{shell}: inherited the first queue"
-        );
-        assert!(
-            !second_queue.paused,
-            "{shell}: inherited the first pause state"
-        );
-        assert!(!String::from_utf8_lossy(&second.output).contains("another session active"));
-        second.send(b"\x11printf second > second-result\r");
-        second.drain(Duration::from_millis(700));
-        let second_queue = cmdq::queue::Queue::load_or_default(&second_path);
-        assert_eq!(second_queue.len(), 1);
-        assert_eq!(
-            second_queue.front().unwrap().command,
-            "printf second > second-result"
-        );
-        assert!(!second_queue.paused);
+    let mut second = Session::new_in(shell, "PROMPT='MATRIX> '\n", dir.clone()).unwrap();
+    let second_path = second.queue_path();
+    assert_ne!(first_path, second_path);
+    second.drain(UNCHANGED_WAIT);
+    let second_queue = cmdq::queue::Queue::load_or_default(&second_path);
+    assert!(
+        second_queue.is_empty(),
+        "{shell}: inherited the first queue"
+    );
+    assert!(
+        !second_queue.paused,
+        "{shell}: inherited the first pause state"
+    );
+    assert!(!String::from_utf8_lossy(&second.output).contains("another session active"));
+    second.send(b"\x11printf second > second-result\r");
+    second.expect_queue(&second_path, |queue| queue.len() == 1);
+    let second_queue = cmdq::queue::Queue::load_or_default(&second_path);
+    assert_eq!(second_queue.len(), 1);
+    assert_eq!(
+        second_queue.front().unwrap().command,
+        "printf second > second-result"
+    );
+    assert!(!second_queue.paused);
 
-        second.send(b"\x0b\x0b");
-        second.drain(Duration::from_millis(700));
-        assert!(cmdq::queue::Queue::load_or_default(&second_path).is_empty());
-        first.drain(Duration::from_millis(700));
-        assert_eq!(std::fs::read(&first_path).unwrap(), first_saved);
-        second.send(b"\x1bu\x18"); // Undo and start only the second session's queue.
-        second.expect_file("second-result", "second");
-        second.drain(Duration::from_millis(700));
-        first.drain(Duration::from_millis(700));
-        assert!(!first.file("first-result").exists());
-        assert!(!first.file("legacy-result").exists());
-        assert_eq!(std::fs::read(&first_path).unwrap(), first_saved);
-        assert_eq!(std::fs::read(&legacy_path).unwrap(), legacy_bytes);
+    second.send(b"\x0b\x0b");
+    second.expect_queue(&second_path, |queue| queue.is_empty());
+    assert!(cmdq::queue::Queue::load_or_default(&second_path).is_empty());
+    first.drain(UNCHANGED_WAIT);
+    assert_eq!(std::fs::read(&first_path).unwrap(), first_saved);
+    second.send(b"\x1bu\x18"); // Undo and start only the second session's queue.
+    second.expect_file("second-result", "second");
+    second.drain(UNCHANGED_WAIT);
+    first.drain(UNCHANGED_WAIT);
+    assert!(!first.file("first-result").exists());
+    assert!(!first.file("legacy-result").exists());
+    assert_eq!(std::fs::read(&first_path).unwrap(), first_saved);
+    assert_eq!(std::fs::read(&legacy_path).unwrap(), legacy_bytes);
 
-        // A later launch must not adopt a stopped session's saved commands.
-        drop(first);
-        let third = Session::new_in(shell, "PROMPT='MATRIX> '\n", dir.clone()).unwrap();
-        assert_ne!(third.queue_path(), first_path);
-        assert!(cmdq::queue::Queue::load_or_default(&third.queue_path()).is_empty());
-        assert_eq!(std::fs::read(&first_path).unwrap(), first_saved);
-    }
+    // A later launch must not adopt a stopped session's saved commands.
+    drop(first);
+    let third = Session::new_in(shell, "PROMPT='MATRIX> '\n", dir.clone()).unwrap();
+    assert_ne!(third.queue_path(), first_path);
+    assert!(cmdq::queue::Queue::load_or_default(&third.queue_path()).is_empty());
+    assert_eq!(std::fs::read(&first_path).unwrap(), first_saved);
 }
 
 fn queue_lifecycle(shell: &str) {
@@ -357,7 +397,7 @@ fn integration_paths_preserve_quotes_and_backslashes_in_all_shells() {
 }
 
 fn direct_input(shell: &str) {
-    let Some(mut s) = Session::new(shell) else {
+    let Some(mut s) = Session::with_short_panel_delay(shell) else {
         return;
     };
     // No recognizable prompt and no alternate screen. Echo-off input must
@@ -366,7 +406,7 @@ fn direct_input(shell: &str) {
         "sh -c 'stty -echo; printf READY; read answer; stty echo; printf %s \"$answer\" > answer'",
     );
     s.expect(b"READY");
-    s.drain(Duration::from_millis(1750));
+    s.drain(PANEL_WAIT);
     s.send(b"private-answer\r");
     s.expect_file("answer", "private-answer");
     s.expect(b"\x1b]133;D;0;cmdq=1");
@@ -375,7 +415,7 @@ fn direct_input(shell: &str) {
     // A raw reader with no output also needs keys, including Ctrl-Q and Esc.
     s.command("sh -c 'stty raw -echo; head -c 2 > raw; stty sane'");
     s.expect(b"\x1b]133;C;cmdq=1");
-    s.drain(Duration::from_millis(1750));
+    s.drain(PANEL_WAIT);
     s.send(b"\x11\x1b");
     s.expect_file("raw", "\x11\x1b");
     s.expect(b"\x1b]133;D;0;cmdq=1");
@@ -387,7 +427,7 @@ fn direct_input(shell: &str) {
 }
 
 fn real_programs(shell: &str) {
-    let Some(mut s) = Session::new(shell) else {
+    let Some(mut s) = Session::with_short_panel_delay(shell) else {
         return;
     };
     for program in ["vim", "less", "git"] {
@@ -398,7 +438,7 @@ fn real_programs(shell: &str) {
     }
     s.command("vim -Nu NONE -n -i NONE edited");
     s.expect(b"\x1b[?1049h");
-    s.drain(Duration::from_millis(1750));
+    s.drain(PANEL_WAIT);
     s.send(b"ihello from vim\x1b");
     s.drain(Duration::from_millis(100));
     s.send(b":wq\r");
@@ -411,14 +451,14 @@ fn real_programs(shell: &str) {
     .unwrap();
     s.command("less -X long-file");
     s.expect(b"line 0");
-    s.drain(Duration::from_millis(1750));
+    s.drain(PANEL_WAIT);
     s.send(b" q");
     s.expect(b"\x1b]133;D;0;cmdq=1");
     std::fs::write(s.file("before"), "old\n".repeat(150)).unwrap();
     std::fs::write(s.file("after"), "new\n".repeat(150)).unwrap();
     s.command("env GIT_PAGER='less -+F' git --paginate diff --no-index before after");
     s.expect(b"diff --git");
-    s.drain(Duration::from_millis(1750));
+    s.drain(PANEL_WAIT);
     s.send(b"q");
     s.expect(b"\x1b]133;D;1;cmdq=1");
     s.command("printf recovered > recovered");
@@ -426,7 +466,11 @@ fn real_programs(shell: &str) {
 }
 
 macro_rules! shell_tests {
-    ($queue:ident, $input:ident, $apps:ident, $shell:literal) => {
+    ($sessions:ident, $queue:ident, $input:ident, $apps:ident, $shell:literal) => {
+        #[test]
+        fn $sessions() {
+            simultaneous_sessions($shell);
+        }
         #[test]
         fn $queue() {
             queue_lifecycle($shell);
@@ -441,9 +485,27 @@ macro_rules! shell_tests {
         }
     };
 }
-shell_tests!(bash_queue, bash_direct_input, bash_real_programs, "bash");
-shell_tests!(zsh_queue, zsh_direct_input, zsh_real_programs, "zsh");
-shell_tests!(fish_queue, fish_direct_input, fish_real_programs, "fish");
+shell_tests!(
+    bash_simultaneous_sessions,
+    bash_queue,
+    bash_direct_input,
+    bash_real_programs,
+    "bash"
+);
+shell_tests!(
+    zsh_simultaneous_sessions,
+    zsh_queue,
+    zsh_direct_input,
+    zsh_real_programs,
+    "zsh"
+);
+shell_tests!(
+    fish_simultaneous_sessions,
+    fish_queue,
+    fish_direct_input,
+    fish_real_programs,
+    "fish"
+);
 
 #[test]
 fn manual_queue_recovery_waits_for_explicit_start_in_all_shells() {
@@ -673,19 +735,19 @@ fn child_negotiated_keyboard_protocol_preserves_press_and_release() {
 
 #[test]
 fn posix_shell_is_explicit_transparent_passthrough() {
-    let Some(mut s) = Session::new("sh") else {
+    let Some(mut s) = Session::with_short_panel_delay("sh") else {
         return;
     };
     assert!(String::from_utf8_lossy(&s.output).contains("no queue hooks"));
     s.command("sh -c 'stty raw -echo; head -c 1 > input; stty sane'");
-    s.drain(Duration::from_millis(1750));
+    s.drain(PANEL_WAIT);
     s.send(b"\x11");
     s.expect_file("input", "\x11");
     assert!(!s.file("data/cmdq/queue.json").exists());
 }
 
 fn editor_bug_bash(shell: &str) {
-    let Some(mut s) = Session::new(shell) else {
+    let Some(mut s) = Session::with_short_panel_delay(shell) else {
         return;
     };
     // Edit, reorder, delete, and restore without losing the unfinished draft.
@@ -710,7 +772,7 @@ fn editor_bug_bash(shell: &str) {
     // F2 sends input to a canonical reader, then restores the exact draft.
     s.command("sh -c 'read answer; printf %s \"$answer\" > answer'");
     s.expect(b"\x1b]133;C;cmdq=1");
-    s.drain(Duration::from_millis(1750));
+    s.drain(PANEL_WAIT);
     s.send(b"printf kept > kept\x1bOQyes\r");
     s.expect_file("answer", "yes");
     s.expect(b"\x1b]133;D;0;cmdq=1");
