@@ -591,7 +591,8 @@ fn bash_integration_accepts_prompt_command_with_trailing_semicolon() {
             "{case}: user prompt hook did not run with the command status; log={log:?}"
         );
 
-        writer.write_all(b"exit\n").unwrap();
+        // Kill rather than type `exit`, so a stuck shell cannot hang the suite.
+        let _ = child.kill();
         let _ = child.wait();
     }
 }
