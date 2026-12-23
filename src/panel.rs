@@ -76,7 +76,7 @@ pub struct PanelState<'a> {
 
 /// The queue itself confirms routine actions. Only actionable feedback needs a row.
 fn panel_notice<'a>(view: &'a PanelState<'_>) -> Option<&'a str> {
-    // These states are already explained by the header or confirmation hint.
+    // These states are already explained by the header or the clear hint.
     if view.queue.paused
         && !view.shell_input
         && !view.passthrough_to_child
@@ -86,7 +86,7 @@ fn panel_notice<'a>(view: &'a PanelState<'_>) -> Option<&'a str> {
     {
         return view.activity;
     }
-    if view.pending_clear || view.pending_quit {
+    if view.pending_clear {
         return None;
     }
     let explained = match view.status_kind {
@@ -730,7 +730,10 @@ fn paint_help(
         ("Ctrl-C", "interrupt command; pause queue"),
         ("Ctrl-Z", "suspend command"),
         ("Ctrl-\\", "send SIGQUIT / return to queue"),
-        ("Ctrl-D", "quit; twice if queued; delete if draft has text"),
+        (
+            "Ctrl-D",
+            "quit; twice if running or queued; delete if draft has text",
+        ),
         ("F1 / Esc / Enter", "close help"),
     ];
     let avail = panel_height.saturating_sub(1) as usize;

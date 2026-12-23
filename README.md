@@ -54,7 +54,7 @@ out of the way. At an idle shell, Ctrl-Q opens a queue; Ctrl-X starts it.
 | ↑ / ↓ | Edit queued commands; preserve your draft |
 | Alt-↑ / Alt-↓ | Move the command being edited |
 | Esc | Clear the draft or cancel an edit |
-| Ctrl-D | Delete the edited item; on an empty draft, quit (twice if queued) |
+| Ctrl-D | Delete the edited item; on an empty draft, quit (twice if running or queued) |
 | Alt-S | Toggle “only if previous succeeds” |
 | Ctrl-X | Pause, resume, or start the queue |
 | Ctrl-K twice | Clear the queue |

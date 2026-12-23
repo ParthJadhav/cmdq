@@ -200,7 +200,8 @@ pub(super) fn handle_key(
         && state.editor.editing_index.is_none()
         && state.editor.buffer.is_empty()
     {
-        if state.queue.is_empty() {
+        let running = matches!(state.shell_state, ShellState::Running);
+        if state.queue.is_empty() && (!running || state.pending_quit_active()) {
             return KeyOutcome::Quit;
         }
         if state.pending_quit_active() {
@@ -211,16 +212,19 @@ pub(super) fn handle_key(
             return KeyOutcome::Quit;
         }
         state.pending_quit_at = Some(Instant::now());
-        state.set_status(format!(
-            "queue has {} pending — press ^D again to discard and quit",
-            state.queue.len()
-        ));
+        let prompt = if state.queue.is_empty() {
+            "a command is still running — press ^D again to stop it and quit".to_string()
+        } else {
+            format!(
+                "queue has {} pending — press ^D again to discard and quit",
+                state.queue.len()
+            )
+        };
+        state.set_status_as(StatusKind::Confirmation, prompt);
         return KeyOutcome::Continue;
     }
 
-    if state.pending_quit_at.is_some() {
-        state.pending_quit_at = None;
-    }
+    withdraw_pending_quit(state);
 
     if !editor_owns
         && !state.terminal_allows_panel
@@ -451,9 +455,16 @@ fn is_ctrl_k(key: &KeyEvent) -> bool {
     key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('k' | 'K'))
 }
 
+/// Drop a pending Ctrl-D confirmation and the notice that asked for it.
+fn withdraw_pending_quit(state: &mut AppState) {
+    if state.pending_quit_at.take().is_some() && state.status_kind == StatusKind::Confirmation {
+        state.clear_status();
+    }
+}
+
 pub(super) fn handle_paste(text: String, state: &mut AppState, shell: &mut ShellInput<'_>) {
     state.show_help = false;
-    state.pending_quit_at = None;
+    withdraw_pending_quit(state);
     if state.pending_clear_at.is_some() {
         withdraw_pending_clear(state);
     }

@@ -20,6 +20,9 @@ release must be 0.5.0 or later:
 - Bash integration works when an existing `PROMPT_COMMAND` ends in `;`. It used
   to cause a syntax error at each prompt that disabled the queue and the user's
   own hook.
+- Ctrl-D on an empty draft asks for a second press while a command is running,
+  even with nothing queued. One press used to quit and stop the command. The
+  panel now also says what the second press will stop or discard.
 
 ## 0.4.1
 
