@@ -12,7 +12,8 @@ use crate::panel::StatusKind;
 /// full sentence, and never shorter than any confirmation window it explains.
 pub(super) const STATUS_TTL: Duration = Duration::from_secs(4);
 
-/// A second Ctrl-D within this window discards a non-empty queue and quits.
+/// A second Ctrl-D within this window quits, stopping a running command and
+/// discarding a non-empty queue.
 pub(super) const QUIT_CONFIRM_WINDOW: Duration = Duration::from_secs(3);
 
 /// Ctrl-K throws away every queued command with no undo, and it doubles as a

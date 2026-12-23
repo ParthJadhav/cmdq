@@ -2195,6 +2195,154 @@ fn confirmed_ctrl_d_discards_queue_before_quit() {
 }
 
 #[test]
+fn ctrl_d_with_an_empty_queue_confirms_while_a_command_runs() {
+    let mut s = make_state();
+    s.command_started_at = Some(Instant::now() - panel_delay());
+    assert!(s.editor_owns_input());
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let mut w: Box<dyn Write + Send> = Box::new(VecWriter(buf.clone()));
+    let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+
+    let first = handle_key(ctrl_d, &mut s, &mut w);
+    assert!(
+        matches!(first, KeyOutcome::Continue),
+        "one Ctrl-D must not stop the running command"
+    );
+    assert!(s.pending_quit_active());
+
+    let second = handle_key(ctrl_d, &mut s, &mut w);
+    assert!(matches!(second, KeyOutcome::Quit));
+    assert!(!s.queue_dirty, "there was no queue to discard");
+    assert!(
+        buf.lock().unwrap().is_empty(),
+        "Ctrl-D must not reach the child"
+    );
+}
+
+#[test]
+fn ctrl_d_with_an_empty_queue_quits_at_once_when_idle() {
+    let mut s = make_state();
+    s.shell_state = ShellState::AtPrompt;
+    s.force_queue = true;
+    let mut w: Box<dyn Write + Send> = Box::new(io::sink());
+
+    let outcome = handle_key(
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+        &mut s,
+        &mut w,
+    );
+
+    assert!(matches!(outcome, KeyOutcome::Quit));
+}
+
+#[test]
+fn expired_ctrl_d_confirmation_asks_again_while_a_command_runs() {
+    let mut s = make_state();
+    s.command_started_at = Some(Instant::now() - panel_delay());
+    s.pending_quit_at = Some(Instant::now() - QUIT_CONFIRM_WINDOW - Duration::from_secs(1));
+    let mut w: Box<dyn Write + Send> = Box::new(io::sink());
+
+    let outcome = handle_key(
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+        &mut s,
+        &mut w,
+    );
+
+    assert!(matches!(outcome, KeyOutcome::Continue));
+    assert!(s.pending_quit_active());
+}
+
+#[test]
+fn typing_or_pasting_withdraws_the_ctrl_d_confirmation() {
+    for paste in [false, true] {
+        let mut s = make_state();
+        s.command_started_at = Some(Instant::now() - panel_delay());
+        let mut w: Box<dyn Write + Send> = Box::new(io::sink());
+        let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+
+        let first = handle_key(ctrl_d, &mut s, &mut w);
+        assert!(matches!(first, KeyOutcome::Continue));
+        assert!(s.status.contains("press ^D again"), "status: {}", s.status);
+
+        if paste {
+            handle_paste("x".to_string(), &mut s, &mut w);
+        } else {
+            handle_key(
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+                &mut s,
+                &mut w,
+            );
+        }
+        assert_eq!(s.editor.buffer, "x");
+        assert!(!s.pending_quit_active());
+        assert_eq!(s.status, "", "withdrawn prompt must go");
+
+        handle_key(
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            &mut s,
+            &mut w,
+        );
+        let next = handle_key(ctrl_d, &mut s, &mut w);
+        assert!(
+            matches!(next, KeyOutcome::Continue),
+            "a withdrawn confirmation must not carry over"
+        );
+    }
+}
+
+fn paint_panel_at_80_columns(state: &AppState) -> String {
+    let view = state.panel_view();
+    let mut out = Vec::new();
+    let height = panel::panel_height(&view, 24);
+    panel::paint(&mut out, &view, height, 24, 80, true, (0, 0)).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn panel_explains_what_a_second_ctrl_d_will_do() {
+    for (queued, message) in [
+        (
+            false,
+            "a command is still running — press ^D again to stop it and quit",
+        ),
+        (
+            true,
+            "queue has 1 pending — press ^D again to discard and quit",
+        ),
+    ] {
+        let mut s = make_state();
+        s.command_started_at = Some(Instant::now() - panel_delay());
+        if queued {
+            s.queue.push("echo next", false);
+        }
+        let mut w: Box<dyn Write + Send> = Box::new(io::sink());
+
+        handle_key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            &mut s,
+            &mut w,
+        );
+
+        let painted = paint_panel_at_80_columns(&s);
+        assert!(painted.contains(message), "{painted:?}");
+        assert!(painted.contains("Quit (press again)"), "{painted:?}");
+    }
+}
+
+#[test]
+fn help_says_when_ctrl_d_needs_a_second_press() {
+    let mut s = make_state();
+    s.show_help = true;
+
+    let painted = paint_panel_at_80_columns(&s);
+
+    assert!(
+        painted.contains("quit; twice if running or queued; delete if draft has text"),
+        "{painted:?}"
+    );
+}
+
+#[test]
 fn paste_in_passthrough_is_plain_until_child_enables_bracketed_paste() {
     let mut s = make_state();
     s.shell_state = ShellState::AtPrompt;
