@@ -114,7 +114,9 @@ CMDQ_DEBUG_TRAP
         PROMPT_COMMAND="$_cmdq_prompt_entry; _cmdq_prompt_end"
     elif [[ "$PROMPT_COMMAND" != *"_cmdq_prompt_command"* \
             && "$PROMPT_COMMAND" != *"_cmdq_prompt_start"* ]]; then
-        PROMPT_COMMAND="$_cmdq_prompt_entry; $PROMPT_COMMAND; _cmdq_prompt_end"
+        # Join with newlines: the user's value may end in `;`, and `;;` is a
+        # syntax error that would stop every prompt hook from running.
+        PROMPT_COMMAND="$_cmdq_prompt_entry"$'\n'"$PROMPT_COMMAND"$'\n'"_cmdq_prompt_end"
     fi
     unset _cmdq_prompt_decl _cmdq_prompt_entry
 fi

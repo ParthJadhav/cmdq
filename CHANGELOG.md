@@ -17,6 +17,9 @@ release must be 0.5.0 or later:
   a session is no longer counted twice or has its temp file removed as stale.
 - Bash's prompt-size reassert after a command runs after dispatch, so the shell
   never sees an extra panel-height resize while it reads a queued command.
+- Bash integration works when an existing `PROMPT_COMMAND` ends in `;`. It used
+  to cause a syntax error at each prompt that disabled the queue and the user's
+  own hook.
 
 ## 0.4.1
 

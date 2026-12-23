@@ -496,6 +496,108 @@ fn bash_integration_preserves_existing_debug_trap() {
 }
 
 #[test]
+fn bash_integration_accepts_prompt_command_with_trailing_semicolon() {
+    let integration_path = write_temp_integration();
+    let dir = integration_path.parent().unwrap();
+    let hook = r#"printf "hook:%s\n" "$?" >> "$HOOK_LOG""#;
+
+    for (case, suffix) in [("plain", ""), ("semicolon", ";"), ("semicolon-space", "; ")] {
+        let hook_log = dir.join(format!("prompt-command-{case}.log"));
+        let _ = std::fs::remove_file(&hook_log);
+        let rcfile = dir.join(format!("bashrc-prompt-command-{case}"));
+        // Some distributions' system bashrc makes PROMPT_COMMAND an array, and
+        // assigning to it would keep it one. Unset it to test a plain string.
+        std::fs::write(
+            &rcfile,
+            format!(
+                "PS1='$ '\nunset PROMPT_COMMAND\nPROMPT_COMMAND={}\nsource \"{}\"\n",
+                shell_quote(&format!("{hook}{suffix}")),
+                integration_path.display()
+            ),
+        )
+        .unwrap();
+
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+
+        let mut cmd = CommandBuilder::new("/bin/bash");
+        cmd.arg("--noprofile");
+        cmd.arg("--rcfile");
+        cmd.arg(&rcfile);
+        cmd.arg("-i");
+        cmd.env("CMDQ_ACTIVE", "1");
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("HOOK_LOG", &hook_log);
+
+        let mut child = pair.slave.spawn_command(cmd).unwrap();
+        drop(pair.slave);
+
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let mut writer = pair.master.take_writer().unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Each round starts with an empty buffer, so the markers it sees belong
+        // to that round's command and the prompt that follows it.
+        let rounds: [(&str, &[&str]); 3] = [
+            ("", &["\x1b]133;A", "\x1b]133;B"]),
+            (
+                "echo target\n",
+                &["\x1b]133;C", "\x1b]133;D;0", "\x1b]133;A", "\x1b]133;B"],
+            ),
+            (
+                "(exit 7)\n",
+                &["\x1b]133;C", "\x1b]133;D;7", "\x1b]133;A", "\x1b]133;B"],
+            ),
+        ];
+        for (input, markers) in rounds {
+            writer.write_all(input.as_bytes()).unwrap();
+            writer.flush().unwrap();
+            let mut accum = Vec::new();
+            for marker in markers {
+                let seen =
+                    wait_for_bytes(&rx, &mut accum, marker.as_bytes(), Duration::from_secs(5));
+                let output = String::from_utf8_lossy(&accum);
+                assert!(
+                    seen,
+                    "{case}: no {marker:?} after {input:?}; output:\n{output}"
+                );
+                assert!(
+                    !output.contains("syntax error"),
+                    "{case}: bash rejected PROMPT_COMMAND; output:\n{output}"
+                );
+            }
+        }
+
+        // The user's hook ran at every prompt and saw the command's status.
+        let log = std::fs::read_to_string(&hook_log).unwrap_or_default();
+        assert!(
+            log.ends_with("hook:0\nhook:7\n"),
+            "{case}: user prompt hook did not run with the command status; log={log:?}"
+        );
+
+        // Kill rather than type `exit`, so a stuck shell cannot hang the suite.
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+#[test]
 fn bash_integration_preserves_prompt_command_array_shape() {
     let integration_path = write_temp_integration();
     let script = format!(
