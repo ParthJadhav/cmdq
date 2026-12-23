@@ -1,9 +1,9 @@
 name: CI
 
-# Pull requests run this through the `verify` job in release.yml. A
-# `pull_request` trigger here would run the whole matrix a second time.
 on:
   push:
+    branches: [main, master]
+  pull_request:
     branches: [main, master]
   workflow_call:
 
@@ -66,10 +66,6 @@ jobs:
         env:
           CMDQ_REQUIRE_SHELL_MATRIX: "1"
           skip_global_compinit: "1"
-          # LTO doubles the build time across the test binaries. The Release
-          # workflow runs the PTY suites against the real LTO archives.
-          CARGO_PROFILE_RELEASE_LTO: "off"
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: cargo test --locked --release --all-features
 
   docs:
