@@ -2582,20 +2582,37 @@ fn binary_auto_installs_zsh_integration_for_clean_home() {
 }
 
 #[test]
+fn fish_lookup_rejects_files_that_cannot_run() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("cmdq-fake-fish-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fake = dir.join("fish");
+    std::fs::write(&fake, "").unwrap();
+    let accepted = [0o644, 0o755].map(|mode| {
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(mode)).unwrap();
+        is_runnable_fish(&fake)
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    assert_eq!(accepted, [false, false], "modes 0644 and 0755");
+}
+
+#[test]
 fn binary_auto_installs_fish_integration_for_clean_home() {
-    let Some(fish) = find_shell(&[
-        "/opt/homebrew/bin/fish",
-        "/opt/local/bin/fish",
-        "/usr/local/bin/fish",
-        "/usr/bin/fish",
-        "/bin/fish",
-    ])
+    let search_path = std::env::var_os("PATH").unwrap_or_default();
+    let Some(fish) = [
+        "/opt/homebrew/bin",
+        "/opt/local/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ]
     .map(std::path::PathBuf::from)
-    .or_else(|| {
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-            .map(|dir| dir.join("fish"))
-            .find(|path| path.is_file())
-    }) else {
+    .into_iter()
+    .chain(std::env::split_paths(&search_path))
+    .map(|dir| dir.join("fish"))
+    .find(|path| is_runnable_fish(path)) else {
         skip_missing("fish");
         return;
     };
@@ -3424,6 +3441,14 @@ fn find_shell<'a>(candidates: &'a [&'a str]) -> Option<&'a str> {
         .iter()
         .copied()
         .find(|path| std::path::Path::new(path).exists())
+}
+
+/// A file named fish may not be executable, or may not be fish at all.
+fn is_runnable_fish(path: &Path) -> bool {
+    Command::new(path)
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success() && output.stdout.starts_with(b"fish"))
 }
 
 /// CI requires every program, so a missing one fails there instead of skipping.
