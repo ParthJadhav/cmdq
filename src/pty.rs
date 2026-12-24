@@ -228,8 +228,21 @@ fn prepare_zdotdir(script: &Path) -> Result<PathBuf> {
     // `typeset -U path PATH` or `typeset -U fpath` at the top of a zshrc
     // would otherwise become function-local and vanish (taking every
     // autoloadable function, including add-zsh-hook, with it).
-    let mk = |dest: &Path, file: &str, also_source_integration: bool| -> Result<()> {
-        let mut content = format!(
+    let mk = |dest: &Path, file: &str, is_zshrc: bool| -> Result<()> {
+        let mut content = String::new();
+        if is_zshrc {
+            // macOS's /etc/zshrc has just derived HISTFILE from our ZDOTDIR,
+            // and Terminal.app's startup file keeps a copy to append to on
+            // exit. Point both at the user's folder, which outlives the session.
+            for var in ["HISTFILE", "SHELL_SESSION_HISTFILE_SHARED"] {
+                content.push_str(&format!(
+                    "if [[ \"${{{var}:-}}\" == \"$_CMDQ_SYNTHETIC_ZDOTDIR/.zsh_history\" ]]; then\n\
+                     \x20 {var}=\"$_CMDQ_USER_ZDOTDIR/.zsh_history\"\n\
+                     fi\n"
+                ));
+            }
+        }
+        content.push_str(&format!(
             "if [[ -n \"${{_CMDQ_USER_ZDOTDIR:-}}\" && -f \"$_CMDQ_USER_ZDOTDIR/{file}\" ]]; then\n\
              \x20 _cmdq_saved_zdotdir=\"${{ZDOTDIR:-}}\"\n\
              \x20 export ZDOTDIR=\"$_CMDQ_USER_ZDOTDIR\"\n\
@@ -237,8 +250,8 @@ fn prepare_zdotdir(script: &Path) -> Result<PathBuf> {
              \x20 export ZDOTDIR=\"$_cmdq_saved_zdotdir\"\n\
              \x20 unset _cmdq_saved_zdotdir\n\
              fi\n"
-        );
-        if also_source_integration {
+        ));
+        if is_zshrc {
             let script_q = shell_single_quote(script);
             content.push_str(&format!("[ -f {script_q} ] && source {script_q}\n"));
         }
