@@ -948,6 +948,41 @@ fn bash_editor_bug_bash() {
     editor_bug_bash("bash");
 }
 
+/// Bash 5.1 is the first release that enables bracketed paste by default.
+fn bash_enables_bracketed_paste() -> bool {
+    executable("bash").is_some_and(|bash| {
+        std::process::Command::new(bash)
+            .args(["-c", "((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 501))"])
+            .status()
+            .unwrap()
+            .success()
+    })
+}
+
+#[test]
+fn bash_multiline_paste_waits_for_enter_after_a_command() {
+    let Some(mut s) = Session::new("bash") else {
+        return;
+    };
+    if !bash_enables_bracketed_paste() {
+        eprintln!("skipping: bash older than 5.1 has no bracketed paste by default");
+        return;
+    }
+    s.command("true");
+    s.expect(b"\x1b]133;D;0;cmdq=1");
+    s.expect(b"\x1b]133;B;cmdq=1");
+    s.drain(Duration::from_millis(150));
+
+    s.send(b"\x1b[200~printf one > paste-one\nprintf two > paste-two\n\x1b[201~");
+    s.drain(Duration::from_millis(700));
+    for name in ["paste-one", "paste-two"] {
+        assert!(!s.file(name).exists(), "{name}: paste ran before Enter");
+    }
+    s.send(b"\r");
+    s.expect_file("paste-one", "one");
+    s.expect_file("paste-two", "two");
+}
+
 #[test]
 fn manually_started_queue_gets_full_terminal_size() {
     for shell in ["bash", "zsh", "fish"] {

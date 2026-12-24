@@ -690,6 +690,80 @@ fn command_end_clears_child_bracketed_paste_mode() {
     );
 }
 
+/// Bash at its first prompt, with a real screen and PTY so the whole marker
+/// handler runs. Nothing is written to the test's own terminal.
+fn bash_state_and_screen() -> (AppState, Screen) {
+    let mut s = make_state();
+    s.shell_state = ShellState::AtPrompt;
+    s.wait_for_bash_prompt = true;
+    let (cols, rows) = (80, 24);
+    let (pty, _io) = ShellPty::spawn(
+        "/bin/sh",
+        crate::shell_integration::ShellKind::Sh,
+        cols,
+        rows,
+    )
+    .unwrap();
+    let screen = Screen::new(pty, screen::shared_restore_state(rows), cols, rows);
+    (s, screen)
+}
+
+fn send_markers(
+    events: impl IntoIterator<Item = crate::osc133::Event>,
+    state: &mut AppState,
+    screen: &mut Screen,
+    shell: &mut Shell,
+) {
+    for event in events {
+        lifecycle::handle_osc_event(event, state, screen, shell.as_mut()).unwrap();
+    }
+}
+
+#[test]
+fn bash_prompt_end_keeps_bracketed_paste_enabled_after_command_end() {
+    use crate::osc133::Event;
+    let (mut s, mut screen) = bash_state_and_screen();
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let mut w: Box<dyn Write + Send> = Box::new(VecWriter(buf.clone()));
+
+    let command_end = Event::CommandEnd { exit_code: Some(0) };
+    send_markers(
+        [Event::CommandStart, command_end],
+        &mut s,
+        &mut screen,
+        &mut w,
+    );
+    // Readline turns paste mode on just before it draws the prompt.
+    s.child.bracketed_paste = true;
+    send_markers([Event::PromptEnd], &mut s, &mut screen, &mut w);
+    handle_paste("echo one\necho two\n".into(), &mut s, &mut w);
+
+    assert_eq!(
+        String::from_utf8_lossy(&buf.lock().unwrap()),
+        "\x1b[200~echo one\necho two\n\x1b[201~"
+    );
+    assert_eq!(s.shell_state, ShellState::AtPrompt);
+}
+
+#[test]
+fn bash_prompt_end_does_not_revive_paste_mode_left_on_by_a_command() {
+    use crate::osc133::Event;
+    let (mut s, mut screen) = bash_state_and_screen();
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let mut w: Box<dyn Write + Send> = Box::new(VecWriter(buf.clone()));
+
+    send_markers([Event::CommandStart], &mut s, &mut screen, &mut w);
+    s.child.bracketed_paste = true;
+    let command_end = Event::CommandEnd { exit_code: Some(0) };
+    send_markers([command_end, Event::PromptEnd], &mut s, &mut screen, &mut w);
+    handle_paste("echo one\necho two\n".into(), &mut s, &mut w);
+
+    assert_eq!(
+        String::from_utf8_lossy(&buf.lock().unwrap()),
+        "echo one\necho two\n"
+    );
+}
+
 #[test]
 fn command_end_clears_manual_passthrough_so_prompt_controls_return() {
     let mut s = make_state();
