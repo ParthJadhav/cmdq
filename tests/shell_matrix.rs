@@ -43,7 +43,7 @@ impl Session {
             shell,
             "PROMPT='MATRIX> '\n",
             std::sync::Arc::new(tempfile::tempdir().unwrap()),
-            Some(SHORT_PANEL_DELAY_MS),
+            &[("CMDQ_PANEL_DELAY_MS", &SHORT_PANEL_DELAY_MS.to_string())],
         )
     }
     fn new_with_zshrc(shell: &str, zshrc: &str) -> Option<Self> {
@@ -54,13 +54,13 @@ impl Session {
         )
     }
     fn new_in(shell: &str, zshrc: &str, dir: std::sync::Arc<tempfile::TempDir>) -> Option<Self> {
-        Self::spawn(shell, zshrc, dir, None)
+        Self::spawn(shell, zshrc, dir, &[])
     }
     fn spawn(
         shell: &str,
         zshrc: &str,
         dir: std::sync::Arc<tempfile::TempDir>,
-        panel_delay_ms: Option<u64>,
+        env: &[(&str, &str)],
     ) -> Option<Self> {
         let Some(shell_path) = executable(shell) else {
             assert!(
@@ -95,6 +95,9 @@ impl Session {
         for key in [
             "CMDQ_ACTIVE",
             "CMDQ_INTEGRATION_LOADED",
+            "_CMDQ_SYNTHETIC_ZDOTDIR",
+            "_CMDQ_LAUNCH_ZDOTDIR",
+            "_CMDQ_USER_ZDOTDIR",
             "BASH_ENV",
             "ENV",
             "PROMPT_COMMAND",
@@ -109,8 +112,8 @@ impl Session {
         cmd.env("XDG_DATA_HOME", dir.path().join("data"));
         cmd.env("TERM", "xterm-256color");
         cmd.env("PS1", "MATRIX> ");
-        if let Some(delay) = panel_delay_ms {
-            cmd.env("CMDQ_PANEL_DELAY_MS", delay.to_string());
+        for (key, value) in env {
+            cmd.env(key, value);
         }
         let child = pair.slave.spawn_command(cmd).unwrap();
         drop(pair.slave);
@@ -227,6 +230,13 @@ impl Session {
             std::fs::read_to_string(path),
             String::from_utf8_lossy(&self.output)
         );
+    }
+    fn wait_for_exit(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "cmdq did not exit");
+            self.drain(Duration::from_millis(20));
+        }
     }
     fn expect_file(&mut self, name: &str, contents: &str) {
         let until = Instant::now() + Duration::from_secs(8);
@@ -596,7 +606,7 @@ fn zsh_keeps_the_keyboard_after_rejecting_a_line() {
     }
 }
 
-/// What macOS sets up while ZDOTDIR is cmdq's session folder: `/etc/zshrc`
+/// What macOS sets up while ZDOTDIR is cmdq's generated folder: `/etc/zshrc`
 /// derives HISTFILE from it, and Terminal.app's startup file copies the result.
 /// Tests cannot edit `/etc/zshrc`, but the user's `.zshenv` runs just as early.
 const MACOS_ZSH_HISTORY: &str = "HISTFILE=${ZDOTDIR:-$HOME}/.zsh_history\n\
@@ -628,11 +638,7 @@ fn zsh_history_survives_the_session_folder() {
     s.expect_file("paths", &format!("{0} {0}\n", history.display()));
     s.drain(Duration::from_millis(150));
     s.command("exit");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while s.child.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "cmdq did not exit");
-        s.drain(Duration::from_millis(20));
-    }
+    s.wait_for_exit();
     let saved = std::fs::read_to_string(history).unwrap();
     assert!(saved.contains("printf old > recalled"), "{saved}");
     assert!(saved.contains("print -r -- $HISTFILE"), "{saved}");
@@ -668,6 +674,135 @@ fn zsh_history_follows_a_zdotdir_set_in_zshenv() {
     let history = s.file("home/zsh/.zsh_history");
     s.command("print -r -- $HISTFILE $SHELL_SESSION_HISTFILE_SHARED > paths");
     s.expect_file("paths", &format!("{0} {0}\n", history.display()));
+}
+
+/// A home folder whose `.zshenv` moves the other startup files to `home/zsh`.
+/// Neither variable is exported, so a shell that has both read both files.
+fn home_with_moved_zsh_files() -> std::sync::Arc<tempfile::TempDir> {
+    let dir = std::sync::Arc::new(tempfile::tempdir().unwrap());
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(home.join("zsh")).unwrap();
+    std::fs::write(
+        home.join(".zshenv"),
+        "FROM_ZSHENV=zshenv\nexport ZDOTDIR=$HOME/zsh\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("zsh/.zshrc"),
+        "FROM_ZSHRC=zshrc\nPROMPT='MATRIX> '\n",
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn zsh_started_after_cmdq_exits_loads_the_users_files() {
+    let Some(mut s) = Session::new_in("zsh", "", home_with_moved_zsh_files()) else {
+        return;
+    };
+    // Like a tmux server: started inside cmdq, it outlives the session and
+    // then opens another zsh with the environment it inherited.
+    std::fs::write(
+        s.file("outlive"),
+        format!(
+            "trap '' HUP\n\
+             while kill -0 {}; do sleep 0.1; done\n\
+             zsh -ic 'print -r -- $FROM_ZSHENV $FROM_ZSHRC > reopened'\n",
+            s.child.process_id().unwrap()
+        ),
+    )
+    .unwrap();
+    s.command("sh outlive < /dev/null > /dev/null 2>&1 &!");
+    s.expect(b"\x1b]133;D;0;cmdq=1");
+    s.drain(Duration::from_millis(150));
+    s.command("exit");
+    s.wait_for_exit();
+    s.expect_file("reopened", "zshenv zshrc\n");
+}
+
+#[test]
+fn zsh_sessions_share_startup_files_that_outlive_the_stale_sweep() {
+    let dir = home_with_moved_zsh_files();
+    let Some(mut first) = Session::new_in("zsh", "", dir.clone()) else {
+        return;
+    };
+    // A folder an earlier version left behind more than a day ago.
+    let day_old = std::time::SystemTime::now() - Duration::from_secs(25 * 60 * 60);
+    let nanos = day_old
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let stale = first.file(&format!("data/cmdq/sessions/zsh-1-{}-0", nanos * 1000));
+    std::fs::create_dir_all(&stale).unwrap();
+
+    let mut second = Session::new_in("zsh", "", dir).unwrap();
+    assert!(!stale.exists(), "stale session folder was kept");
+    let shared = format!("{}\n", first.file("data/cmdq/zsh").display());
+    first.command("print -r -- $ZDOTDIR > first-zdotdir");
+    first.expect_file("first-zdotdir", &shared);
+    second.command("print -r -- $ZDOTDIR > second-zdotdir");
+    second.expect_file("second-zdotdir", &shared);
+
+    first.drain(Duration::from_millis(150));
+    first.command("exec zsh");
+    first.expect(b"\x1b]133;A;cmdq=1");
+    first.expect(b"MATRIX> ");
+    first.drain(Duration::from_millis(150));
+    first.send(b"\x11print -r -- $FROM_ZSHENV $FROM_ZSHRC > after-exec\r\x18");
+    first.expect_file("after-exec", "zshenv zshrc\n");
+}
+
+#[test]
+fn zsh_launched_with_the_generated_zdotdir_loads_the_users_files() {
+    let dir = home_with_moved_zsh_files();
+    let Some(mut s) = Session::new_in("zsh", "", dir.clone()) else {
+        return;
+    };
+    let vars = [
+        "ZDOTDIR",
+        "_CMDQ_SYNTHETIC_ZDOTDIR",
+        "_CMDQ_LAUNCH_ZDOTDIR",
+        "_CMDQ_USER_ZDOTDIR",
+    ];
+    s.command(&format!(
+        "for v in {}; do printenv $v || echo; done > inherited; print done > saved",
+        vars.join(" ")
+    ));
+    s.expect_file("saved", "done\n");
+    s.drain(Duration::from_millis(150));
+    s.command("exit");
+    s.wait_for_exit();
+
+    let inherited = std::fs::read_to_string(s.file("inherited")).unwrap();
+    let env: Vec<_> = vars.into_iter().zip(inherited.lines()).collect();
+    // A program may pass on every variable, or only the standard one, and the
+    // new session may then keep its generated files in another data folder.
+    let other_data = s.file("other-data").display().to_string();
+    let moved = [env[0], ("XDG_DATA_HOME", other_data.as_str())];
+    for (name, env) in [
+        ("all", &env[..]),
+        ("zdotdir", &env[..1]),
+        ("moved", &moved[..]),
+    ] {
+        let mut s = Session::spawn("zsh", "", dir.clone(), env).unwrap();
+        s.command(&format!("print -r -- $FROM_ZSHENV $FROM_ZSHRC > {name}"));
+        s.expect_file(name, "zshenv zshrc\n");
+    }
+}
+
+#[test]
+fn install_integration_inside_cmdq_edits_the_users_zshrc() {
+    let Some(mut s) = Session::new_in("zsh", "", home_with_moved_zsh_files()) else {
+        return;
+    };
+    s.command(&format!(
+        "'{}' --shell zsh --install-integration; print $? > installed",
+        Path::new(&common::cmdq_binary()).display()
+    ));
+    s.expect_file("installed", "0\n");
+    let zshrc = std::fs::read_to_string(s.file("home/zsh/.zshrc")).unwrap();
+    assert!(zshrc.starts_with("FROM_ZSHRC=zshrc\n"), "{zshrc}");
+    assert_eq!(zshrc.matches("# >>> cmdq").count(), 1, "{zshrc}");
 }
 
 #[test]

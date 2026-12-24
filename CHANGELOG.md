@@ -27,6 +27,11 @@ release must be 0.5.0 or later:
   commands were missing, and the session's own were deleted on exit.
 - The queue panel stays closed after zsh rejects a line such as `echo )`. It
   used to open with nothing running and take the keys meant for the shell.
+- Zsh loads your startup files in programs that outlive cmdq, such as tmux, and
+  after `exec zsh` in a session more than a day old. `ZDOTDIR` used to name a
+  session folder that was later deleted.
+- `cmdq --install-integration` run inside a zsh session edits your own `.zshrc`
+  instead of a temporary copy.
 
 ## 0.4.1
 
