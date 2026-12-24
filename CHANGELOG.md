@@ -32,6 +32,8 @@ release must be 0.5.0 or later:
   session folder that was later deleted.
 - `cmdq --install-integration` run inside a zsh session edits your own `.zshrc`
   instead of a temporary copy.
+- Pasting several lines at a Bash 5.1+ prompt waits for Enter after a command
+  has run, not only at the first prompt. The lines used to run at once.
 
 ## 0.4.1
 

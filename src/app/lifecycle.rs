@@ -109,7 +109,13 @@ pub(super) fn handle_osc_event(
             mark_command_started(state);
         }
         osc133::Event::CommandEnd { exit_code } => {
+            let prompt_bracketed_paste = state.child.bracketed_paste;
             let child = command_ended(state, exit_code);
+            if bash_prompt_ready {
+                // D already cleared the program's modes. Readline enables
+                // paste mode for the new prompt between D and B, so keep it.
+                state.child.bracketed_paste = prompt_bracketed_paste;
+            }
             screen.end_child_modes(child.alt_screen, child.mouse_capture, child.focus_events)?;
             if state.wait_for_bash_prompt && !bash_prompt_ready {
                 state.pending_bash_exit = Some(exit_code);
