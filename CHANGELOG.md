@@ -23,6 +23,8 @@ release must be 0.5.0 or later:
 - Ctrl-D on an empty draft asks for a second press while a command is running,
   even with nothing queued. One press used to quit and stop the command. The
   panel now also says what the second press will stop or discard.
+- Zsh on macOS keeps its history when `.zshrc` does not set `HISTFILE`. Earlier
+  commands were missing, and the session's own were deleted on exit.
 
 ## 0.4.1
 

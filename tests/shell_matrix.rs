@@ -73,6 +73,8 @@ impl Session {
             "BASH_ENV",
             "ENV",
             "PROMPT_COMMAND",
+            // Terminal.app's zsh startup file swaps in per-session history.
+            "TERM_PROGRAM",
         ] {
             cmd.env_remove(key);
         }
@@ -506,6 +508,80 @@ fn zsh_rc_top_level_typeset_survives_the_startup_shim() {
         "autoload broke during startup: {}",
         String::from_utf8_lossy(&s.output)
     );
+}
+
+/// What macOS sets up while ZDOTDIR is cmdq's session folder: `/etc/zshrc`
+/// derives HISTFILE from it, and Terminal.app's startup file copies the result.
+/// Tests cannot edit `/etc/zshrc`, but the user's `.zshenv` runs just as early.
+const MACOS_ZSH_HISTORY: &str = "HISTFILE=${ZDOTDIR:-$HOME}/.zsh_history\n\
+                                 HISTSIZE=2000\n\
+                                 SAVEHIST=1000\n\
+                                 SHELL_SESSION_HISTFILE_SHARED=$HISTFILE\n";
+
+/// A home folder whose zsh starts with `zshenv` and one earlier history entry.
+fn home_with_zsh_history(zshenv: &str) -> std::sync::Arc<tempfile::TempDir> {
+    let dir = std::sync::Arc::new(tempfile::tempdir().unwrap());
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join(".zshenv"), zshenv).unwrap();
+    std::fs::write(home.join(".zsh_history"), "printf old > recalled\n").unwrap();
+    dir
+}
+
+#[test]
+fn zsh_history_survives_the_session_folder() {
+    let dir = home_with_zsh_history(MACOS_ZSH_HISTORY);
+    let Some(mut s) = Session::new_in("zsh", "PROMPT='MATRIX> '\n", dir) else {
+        return;
+    };
+    let history = s.file("home/.zsh_history");
+    s.send(b"\x1b[A\r");
+    s.expect_file("recalled", "old");
+    s.drain(Duration::from_millis(150));
+    s.command("print -r -- $HISTFILE $SHELL_SESSION_HISTFILE_SHARED > paths");
+    s.expect_file("paths", &format!("{0} {0}\n", history.display()));
+    s.drain(Duration::from_millis(150));
+    s.command("exit");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while s.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "cmdq did not exit");
+        s.drain(Duration::from_millis(20));
+    }
+    let saved = std::fs::read_to_string(history).unwrap();
+    assert!(saved.contains("printf old > recalled"), "{saved}");
+    assert!(saved.contains("print -r -- $HISTFILE"), "{saved}");
+}
+
+#[test]
+fn zsh_history_file_set_by_the_user_wins() {
+    // `.zshrc` already sees the corrected path, as configs that only fill in
+    // an empty HISTFILE need, and whatever it then sets is left alone.
+    let dir = home_with_zsh_history(MACOS_ZSH_HISTORY);
+    let rc = "inherited=$HISTFILE\nHISTFILE=$HOME/custom\nPROMPT='MATRIX> '\n";
+    let Some(mut s) = Session::new_in("zsh", rc, dir) else {
+        return;
+    };
+    let home = s.file("home");
+    s.command("print -r -- $inherited $HISTFILE > paths");
+    s.expect_file(
+        "paths",
+        &format!("{0}/.zsh_history {0}/custom\n", home.display()),
+    );
+}
+
+#[test]
+fn zsh_history_follows_a_zdotdir_set_in_zshenv() {
+    // The new folder has no .zshrc, so the prompt comes from a hook that also
+    // overrides the one macOS sets in /etc/zshrc.
+    let zshenv =
+        format!("{MACOS_ZSH_HISTORY}export ZDOTDIR=$HOME/zsh\nprecmd() {{ PROMPT='MATRIX> '; }}\n");
+    let dir = home_with_zsh_history(&zshenv);
+    let Some(mut s) = Session::new_in("zsh", "", dir) else {
+        return;
+    };
+    let history = s.file("home/zsh/.zsh_history");
+    s.command("print -r -- $HISTFILE $SHELL_SESSION_HISTFILE_SHARED > paths");
+    s.expect_file("paths", &format!("{0} {0}\n", history.display()));
 }
 
 #[test]
