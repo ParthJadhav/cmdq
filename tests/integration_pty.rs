@@ -10,12 +10,18 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
 const SHELL_INTEGRATION_BASH: &str = include_str!("../shell/integration.bash");
 
+/// Written once and shared: tests run in parallel, and rewriting the file would
+/// let another test's shell source it while it is empty.
 fn write_temp_integration() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("cmdq-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("integration.bash");
-    std::fs::write(&path, SHELL_INTEGRATION_BASH).unwrap();
-    path
+    static PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("cmdq-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("integration.bash");
+        std::fs::write(&path, SHELL_INTEGRATION_BASH).unwrap();
+        path
+    })
+    .clone()
 }
 
 fn shell_quote(s: &str) -> String {
