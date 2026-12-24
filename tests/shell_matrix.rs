@@ -401,9 +401,10 @@ fn direct_input(shell: &str) {
         return;
     };
     // No recognizable prompt and no alternate screen. Echo-off input must
-    // never become a persisted queue entry (e.g. passwords).
+    // never become a persisted queue entry (e.g. passwords). READY is split so
+    // that the echoed command line does not count as the program being ready.
     s.command(
-        "sh -c 'stty -echo; printf READY; read answer; stty echo; printf %s \"$answer\" > answer'",
+        "sh -c 'stty -echo; printf REA%s DY; read answer; stty echo; printf %s \"$answer\" > answer'",
     );
     s.expect(b"READY");
     s.drain(PANEL_WAIT);
@@ -415,12 +416,14 @@ fn direct_input(shell: &str) {
     // A raw reader with no output also needs keys, including Ctrl-Q and Esc.
     s.command("sh -c 'stty raw -echo; head -c 2 > raw; stty sane'");
     s.expect(b"\x1b]133;C;cmdq=1");
+    s.expect_file("raw", ""); // Created once raw mode is on.
     s.drain(PANEL_WAIT);
     s.send(b"\x11\x1b");
     s.expect_file("raw", "\x11\x1b");
     s.expect(b"\x1b]133;D;0;cmdq=1");
     s.command("sh -c 'stty raw -echo; head -c 10 > keys; stty sane'");
     s.expect(b"\x1b]133;C;cmdq=1");
+    s.expect_file("keys", "");
     s.drain(Duration::from_millis(250));
     s.send(b"\x1bOA\x1b[15;2~");
     s.expect_file("keys", "\x1bOA\x1b[15;2~");
@@ -740,6 +743,7 @@ fn posix_shell_is_explicit_transparent_passthrough() {
     };
     assert!(String::from_utf8_lossy(&s.output).contains("no queue hooks"));
     s.command("sh -c 'stty raw -echo; head -c 1 > input; stty sane'");
+    s.expect_file("input", ""); // Created once raw mode is on.
     s.drain(PANEL_WAIT);
     s.send(b"\x11");
     s.expect_file("input", "\x11");
