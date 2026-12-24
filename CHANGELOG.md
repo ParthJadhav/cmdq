@@ -25,6 +25,8 @@ release must be 0.5.0 or later:
   panel now also says what the second press will stop or discard.
 - Zsh on macOS keeps its history when `.zshrc` does not set `HISTFILE`. Earlier
   commands were missing, and the session's own were deleted on exit.
+- The queue panel stays closed after zsh rejects a line such as `echo )`. It
+  used to open with nothing running and take the keys meant for the shell.
 
 ## 0.4.1
 
