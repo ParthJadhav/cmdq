@@ -5,6 +5,7 @@ use std::sync::Mutex;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::keys::ESC_DOUBLE_TAP_WINDOW;
+use super::lifecycle::handle_osc_event;
 use super::lifecycle::mark_command_started;
 use super::lifecycle::update_child_input_detection;
 use super::queue_actions::{clear_queue, restore_removed_commands};
@@ -12,6 +13,7 @@ use super::queue_sync::{QUEUE_SYNC_INTERVAL, RestoredQueue, sync_queue_from_disk
 use super::shell_syntax::is_likely_complete_shell_command;
 use super::status::{RESUME_CWD_CONFIRM_WINDOW, STATUS_TTL, truncate_for_status};
 use super::*;
+use crate::osc133;
 
 const ETX: u8 = 0x03;
 const FS: u8 = 0x1c;
@@ -1015,6 +1017,41 @@ fn newline_paste_at_prompt_optimistically_starts_command_for_fast_followup() {
 
     assert_eq!(&*buf.lock().unwrap(), b"sleep 5\n");
     assert_eq!(s.editor.buffer, "e");
+}
+
+#[test]
+fn prompt_after_a_rejected_line_forgets_the_assumed_command() {
+    let mut s = make_state();
+    s.shell_kind = ShellKind::Zsh;
+    s.shell_state = ShellState::AtPrompt;
+    let (cols, rows) = (80, 24);
+    let (pty, _io) = ShellPty::spawn("/bin/sh", ShellKind::Sh, cols, rows).unwrap();
+    let mut screen = Screen::new(pty, shared_restore_state(rows), cols, rows);
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let mut w: Box<dyn Write + Send> = Box::new(VecWriter(buf.clone()));
+
+    for code in "echo )".chars().map(KeyCode::Char).chain([KeyCode::Enter]) {
+        handle_key(KeyEvent::new(code, KeyModifiers::NONE), &mut s, &mut w);
+    }
+    assert!(matches!(s.shell_state, ShellState::Running));
+    assert!(s.command_tty_check_after.is_some());
+    s.command_started_at = Some(Instant::now() - panel_delay());
+    assert!(s.editor_owns_input());
+
+    // Zsh never ran the line, so only the next prompt is reported.
+    handle_osc_event(osc133::Event::PromptStart, &mut s, &mut screen, &mut w).unwrap();
+    assert!(matches!(s.shell_state, ShellState::AtPrompt));
+    assert!(s.command_started_at.is_none());
+    assert!(s.command_tty_check_after.is_none());
+    assert!(!s.panel_should_be_visible());
+    assert!(!s.editor_owns_input());
+
+    // A queued command is dispatched before the prompt marker and timed from
+    // its own start marker.
+    handle_osc_event(osc133::Event::CommandStart, &mut s, &mut screen, &mut w).unwrap();
+    assert!(matches!(s.shell_state, ShellState::Running));
+    assert!(s.command_started_at.is_some());
+    assert!(s.command_tty_check_after.is_some());
 }
 
 #[test]

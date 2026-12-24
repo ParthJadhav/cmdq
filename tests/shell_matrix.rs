@@ -575,6 +575,27 @@ fn zsh_rc_top_level_typeset_survives_the_startup_shim() {
     );
 }
 
+#[test]
+fn zsh_keeps_the_keyboard_after_rejecting_a_line() {
+    for (line, error) in [
+        ("echo )", "parse error"),
+        ("echo \"hi !nosuch\"", "event not found"),
+    ] {
+        let Some(mut s) = Session::with_short_panel_delay("zsh") else {
+            return;
+        };
+        std::fs::write(s.file("unique-source"), "completed").unwrap();
+        s.command(line);
+        s.expect(error.as_bytes());
+        s.expect(b"\x1b]133;A;cmdq=1");
+        s.drain(PANEL_WAIT);
+        // Only zsh completes file names. The queue would also run a line typed
+        // into its editor, but with the unfinished name.
+        s.send(b"cat unique-s\t > result\r");
+        s.expect_file("result", "completed");
+    }
+}
+
 /// What macOS sets up while ZDOTDIR is cmdq's session folder: `/etc/zshrc`
 /// derives HISTFILE from it, and Terminal.app's startup file copies the result.
 /// Tests cannot edit `/etc/zshrc`, but the user's `.zshenv` runs just as early.

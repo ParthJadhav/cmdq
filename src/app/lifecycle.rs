@@ -92,6 +92,10 @@ pub(super) fn handle_osc_event(
     match event {
         osc133::Event::PromptStart | osc133::Event::PromptEnd => {
             state.shell_state = ShellState::AtPrompt;
+            // Enter only assumed that a command started. Zsh reports no start
+            // or end for a line it rejects, just the next prompt.
+            state.command_started_at = None;
+            state.command_tty_check_after = None;
             state.prompt.new_prompt();
         }
         osc133::Event::CommandStart => {
