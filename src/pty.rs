@@ -3,7 +3,7 @@
 //!
 //! We set `CMDQ_ACTIVE=1` so the shell integration snippet (sourced from rc)
 //! knows to install OSC 133 hooks. We also try to source the snippet directly
-//! for zsh/bash/fish via a temporary rc/init hook so users without integration
+//! for zsh/bash/fish via a generated rc/init hook so users without integration
 //! in their rc still get markers automatically.
 
 use std::io::{Read, Write};
@@ -15,7 +15,7 @@ use portable_pty::{Child, CommandBuilder, ExitStatus, MasterPty, PtySize, native
 
 use crate::atomic_file::{self, Access};
 use crate::shell_integration::{
-    ShellKind, shell_single_quote, write_integration_script, zsh_dot_dir,
+    ShellKind, shell_single_quote, write_integration_script, zsh_dot_dir, zsh_startup_dir,
 };
 
 const STALE_SESSION_DIR_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -61,9 +61,11 @@ impl ShellPty {
             ShellKind::Zsh => {
                 cmd.arg("-i");
                 if let Some(script) = &integration_script {
+                    let user_zdotdir = zsh_dot_dir(&["_CMDQ_LAUNCH_ZDOTDIR", "_CMDQ_USER_ZDOTDIR"])
+                        .context("no home directory")?;
                     let zdotdir = prepare_zdotdir(script).context("prepare zsh startup files")?;
-                    cmd.env("ZDOTDIR", &zdotdir);
-                    session_dirs.push(zdotdir);
+                    cmd.env("ZDOTDIR", zdotdir);
+                    cmd.env("_CMDQ_LAUNCH_ZDOTDIR", user_zdotdir);
                 }
             }
             ShellKind::Bash => {
@@ -200,22 +202,24 @@ fn prepare_bash_rcfile(script: &Path) -> Result<(PathBuf, PathBuf)> {
     Ok((rcfile, session_dir))
 }
 
-/// Build a temporary ZDOTDIR that sources the user's real zsh startup files and then
-/// our integration script. This means cmdq users get OSC 133 even without
+/// Write the ZDOTDIR files that source the user's real zsh startup files and
+/// then our integration script. This means cmdq users get OSC 133 even without
 /// running `--install-integration`.
+///
+/// Sessions share these files, so the user's folder must come from the
+/// environment: `_CMDQ_LAUNCH_ZDOTDIR` is where zsh would have looked without
+/// cmdq, and `_CMDQ_USER_ZDOTDIR` is where the user's `.zshenv` moved it to.
+/// The first never changes, so `exec zsh` starts from the same `.zshenv`.
 fn prepare_zdotdir(script: &Path) -> Result<PathBuf> {
-    let zdotdir = prepare_session_dir("zsh")?;
-
-    let real_zdotdir = zsh_dot_dir().context("no home directory")?;
-    let real_zshenv = real_zdotdir.join(".zshenv");
+    // Earlier versions kept these files in session folders.
+    cleanup_stale_session_dirs(&sessions_dir()?);
+    let zdotdir = zsh_startup_dir()?;
 
     let zdotdir_q = shell_single_quote(&zdotdir);
-    let real_zdotdir_q = shell_single_quote(&real_zdotdir);
-    let real_zshenv_q = shell_single_quote(&real_zshenv);
     let zshenv = format!(
         "_CMDQ_SYNTHETIC_ZDOTDIR={zdotdir_q}\n\
-         _CMDQ_USER_ZDOTDIR={real_zdotdir_q}\n\
-         [ -f {real_zshenv_q} ] && source {real_zshenv_q}\n\
+         _CMDQ_USER_ZDOTDIR=\"${{_CMDQ_LAUNCH_ZDOTDIR:-$HOME}}\"\n\
+         [ -f \"$_CMDQ_USER_ZDOTDIR/.zshenv\" ] && source \"$_CMDQ_USER_ZDOTDIR/.zshenv\"\n\
          if [[ -n \"${{ZDOTDIR:-}}\" && \"$ZDOTDIR\" != \"$_CMDQ_SYNTHETIC_ZDOTDIR\" ]]; then\n\
          \x20 _CMDQ_USER_ZDOTDIR=\"$ZDOTDIR\"\n\
          fi\n\
@@ -233,7 +237,7 @@ fn prepare_zdotdir(script: &Path) -> Result<PathBuf> {
         if is_zshrc {
             // macOS's /etc/zshrc has just derived HISTFILE from our ZDOTDIR,
             // and Terminal.app's startup file keeps a copy to append to on
-            // exit. Point both at the user's folder, which outlives the session.
+            // exit. Point both at the user's folder.
             for var in ["HISTFILE", "SHELL_SESSION_HISTFILE_SHARED"] {
                 content.push_str(&format!(
                     "if [[ \"${{{var}:-}}\" == \"$_CMDQ_SYNTHETIC_ZDOTDIR/.zsh_history\" ]]; then\n\
@@ -266,11 +270,15 @@ fn prepare_zdotdir(script: &Path) -> Result<PathBuf> {
     Ok(zdotdir)
 }
 
-fn prepare_session_dir(prefix: &str) -> Result<PathBuf> {
-    let base = crate::paths::data_dir()
+fn sessions_dir() -> Result<PathBuf> {
+    Ok(crate::paths::data_dir()
         .context("could not locate home/data dir")?
         .join("cmdq")
-        .join("sessions");
+        .join("sessions"))
+}
+
+fn prepare_session_dir(prefix: &str) -> Result<PathBuf> {
+    let base = sessions_dir()?;
     std::fs::create_dir_all(&base).with_context(|| format!("creating {}", base.display()))?;
     cleanup_stale_session_dirs(&base);
     atomic_file::create_unique_dir(&base, &format!("{prefix}-"))
