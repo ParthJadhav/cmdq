@@ -51,11 +51,16 @@ concurrency:
 
 jobs:
   verify:
+    # Pull requests already run ci.yml on their own; tags are gated on it here.
+    if: ${{ github.event_name != 'pull_request' }}
     uses: ./.github/workflows/ci.yml
 
   # Run 'dist plan' (or host) to determine what tasks we need to do
+  # A skipped job also skips everything after it, so the jobs that must run on
+  # pull requests check the results of their direct needs explicitly.
   plan:
     needs: [verify]
+    if: ${{ !cancelled() && (needs.verify.result == 'success' || (needs.verify.result == 'skipped' && github.event_name == 'pull_request')) }}
     runs-on: "ubuntu-22.04"
     outputs:
       val: ${{ steps.plan.outputs.manifest }}
@@ -102,7 +107,7 @@ jobs:
     # Let the initial task tell us to not run (currently very blunt)
     needs:
       - plan
-    if: ${{ fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix.include != null && (needs.plan.outputs.publishing == 'true' || fromJson(needs.plan.outputs.val).ci.github.pr_run_mode == 'upload') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix.include != null && (needs.plan.outputs.publishing == 'true' || fromJson(needs.plan.outputs.val).ci.github.pr_run_mode == 'upload') }}
     strategy:
       fail-fast: false
       # Target platforms/runners are computed by dist in create-release.
@@ -181,6 +186,7 @@ jobs:
     needs:
       - plan
       - build-local-artifacts
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.build-local-artifacts.result == 'success' }}
     runs-on: "ubuntu-22.04"
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -227,6 +233,7 @@ jobs:
   test-artifacts:
     name: Verify archive (${{ matrix.target }})
     needs: [plan, build-local-artifacts, build-global-artifacts]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.build-local-artifacts.result == 'success' && needs.build-global-artifacts.result == 'success' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
