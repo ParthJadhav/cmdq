@@ -775,8 +775,15 @@ fn zsh_launched_with_the_generated_zdotdir_loads_the_users_files() {
 
     let inherited = std::fs::read_to_string(s.file("inherited")).unwrap();
     let env: Vec<_> = vars.into_iter().zip(inherited.lines()).collect();
-    // A program may pass on every variable, or only the standard one.
-    for (name, env) in [("all", &env[..]), ("zdotdir", &env[..1])] {
+    // A program may pass on every variable, or only the standard one, and the
+    // new session may then keep its generated files in another data folder.
+    let other_data = s.file("other-data").display().to_string();
+    let moved = [env[0], ("XDG_DATA_HOME", other_data.as_str())];
+    for (name, env) in [
+        ("all", &env[..]),
+        ("zdotdir", &env[..1]),
+        ("moved", &moved[..]),
+    ] {
         let mut s = Session::spawn("zsh", "", dir.clone(), env).unwrap();
         s.command(&format!("print -r -- $FROM_ZSHENV $FROM_ZSHRC > {name}"));
         s.expect_file(name, "zshenv zshrc\n");

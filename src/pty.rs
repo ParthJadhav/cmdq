@@ -15,7 +15,8 @@ use portable_pty::{Child, CommandBuilder, ExitStatus, MasterPty, PtySize, native
 
 use crate::atomic_file::{self, Access};
 use crate::shell_integration::{
-    ShellKind, shell_single_quote, write_integration_script, zsh_dot_dir, zsh_startup_dir,
+    GENERATED_ZSHENV_START, ShellKind, shell_single_quote, write_integration_script, zsh_dot_dir,
+    zsh_startup_dir,
 };
 
 const STALE_SESSION_DIR_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -217,7 +218,7 @@ fn prepare_zdotdir(script: &Path) -> Result<PathBuf> {
 
     let zdotdir_q = shell_single_quote(&zdotdir);
     let zshenv = format!(
-        "_CMDQ_SYNTHETIC_ZDOTDIR={zdotdir_q}\n\
+        "{GENERATED_ZSHENV_START}{zdotdir_q}\n\
          _CMDQ_USER_ZDOTDIR=\"${{_CMDQ_LAUNCH_ZDOTDIR:-$HOME}}\"\n\
          [ -f \"$_CMDQ_USER_ZDOTDIR/.zshenv\" ] && source \"$_CMDQ_USER_ZDOTDIR/.zshenv\"\n\
          if [[ -n \"${{ZDOTDIR:-}}\" && \"$ZDOTDIR\" != \"$_CMDQ_SYNTHETIC_ZDOTDIR\" ]]; then\n\

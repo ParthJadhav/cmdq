@@ -18,6 +18,10 @@ const ZSH_SNIPPET: &str = include_str!("../shell/integration.zsh");
 const BASH_SNIPPET: &str = include_str!("../shell/integration.bash");
 const FISH_SNIPPET: &str = include_str!("../shell/integration.fish");
 
+/// How every `.zshenv` cmdq generates begins. `zsh_dot_dir` tells generated
+/// folders from the user's by it.
+pub(crate) const GENERATED_ZSHENV_START: &str = "_CMDQ_SYNTHETIC_ZDOTDIR=";
+
 const RC_BLOCK_BEGIN: &str = "# >>> cmdq shell integration >>>";
 const RC_BLOCK_END: &str = "# <<< cmdq shell integration <<<";
 
@@ -104,8 +108,14 @@ pub(crate) fn zsh_dot_dir(saved: &[&str]) -> Option<PathBuf> {
             .map(PathBuf::from)
             .and_then(crate::paths::absolute_path)
     };
+    // The variable and this launch's own folder still count when the files are
+    // gone. Only the files give away another data folder's.
     let generated = [env_dir("_CMDQ_SYNTHETIC_ZDOTDIR"), zsh_startup_dir().ok()];
-    let is_generated = |dir: &PathBuf| generated.iter().flatten().any(|other| other == dir);
+    let is_generated = |dir: &PathBuf| {
+        generated.iter().flatten().any(|other| other == dir)
+            || std::fs::read(dir.join(".zshenv"))
+                .is_ok_and(|text| text.starts_with(GENERATED_ZSHENV_START.as_bytes()))
+    };
     let mut dir = env_dir("ZDOTDIR");
     if dir.as_ref().is_some_and(is_generated) {
         dir = saved

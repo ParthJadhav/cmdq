@@ -91,7 +91,7 @@ with `cargo install --path . --force --locked`, verify `command -v cmdq` and
 - Input ownership combines shell lifecycle markers, child modes, termios and explicit switching. Queue-editor keys and child input must be routed deliberately.
 - Recovery restores pending commands paused for review; it cannot reverse or prove absence of shell side effects.
 - Generated zsh startup files live in `<data dir>/cmdq/zsh` (`zsh_startup_dir`), which every session shares and nothing deletes: programs that inherit `ZDOTDIR` can outlive the session. Keep user-specific paths out of them.
-- `_CMDQ_LAUNCH_ZDOTDIR` names the user's zsh folder at launch and must not be rewritten, so `exec zsh` reads the same `.zshenv`; `_CMDQ_USER_ZDOTDIR` follows a `ZDOTDIR` set there. `zsh_dot_dir` must never return a generated folder.
+- `_CMDQ_LAUNCH_ZDOTDIR` names the user's zsh folder at launch and must not be rewritten, so `exec zsh` reads the same `.zshenv`; `_CMDQ_USER_ZDOTDIR` follows a `ZDOTDIR` set there. `zsh_dot_dir` must never return a generated folder, even one from another data folder; it knows them by `GENERATED_ZSHENV_START`.
 - Empty session directories are cleaned on exit, and startup sweeping protects active/new sessions. Cross-session orphan reattachment remains a proposal.
 
 ## Keep navigation current
