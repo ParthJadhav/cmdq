@@ -59,6 +59,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ matrix.rust }}
+      # Avoid repeating cross-crate LTO for every test executable. Tags still
+      # exercise the unmodified release profile before dist can build anything.
+      - name: Skip link-time optimization for branch and PR tests
+        if: github.ref_type != 'tag'
+        run: echo 'CARGO_PROFILE_RELEASE_LTO=off' >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
       - uses: ./.github/actions/test-dependencies
         with:
