@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 use crate::atomic_file::{self, Access};
 
 /// How often a running session rewrites its lease.
-pub const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+pub const REFRESH_INTERVAL: Duration = Duration::from_secs(20);
 /// A lease older than this belongs to a session that is gone.
-const LEASE_TTL: Duration = Duration::from_secs(5);
+const LEASE_TTL: Duration = Duration::from_secs(60);
 const _: () = assert!(LEASE_TTL.as_millis() > 2 * REFRESH_INTERVAL.as_millis());
 const LEASE_FILE_PREFIX: &str = "session-";
 const LEASE_FILE_SUFFIX: &str = ".json";
@@ -81,6 +81,19 @@ impl SessionLease {
         let _io = lock(&self.io);
         self.record.updated_at_millis = now_millis();
         write_record_atomic(&self.path, &self.record)
+    }
+
+    /// Refresh the lease once it is [`REFRESH_INTERVAL`] old; cheap enough to
+    /// call on every loop pass. The wall clock, unlike `Instant`, also counts
+    /// time asleep, so a woken session refreshes at once. `refresh` advances
+    /// the timestamp even when its write fails, so a failure is retried after
+    /// another interval, not on the next pass.
+    pub fn refresh_if_due(&mut self) -> Result<()> {
+        let age = now_millis().abs_diff(self.record.updated_at_millis);
+        if age >= REFRESH_INTERVAL.as_millis() {
+            self.refresh()?;
+        }
+        Ok(())
     }
 
     pub fn remover(&self) -> LeaseRemover {
@@ -186,5 +199,58 @@ mod tests {
 
         assert_eq!(active_peer_count(&queue_path).unwrap(), 0);
         assert!(!stale.exists());
+    }
+
+    #[test]
+    fn refresh_if_due_leaves_a_fresh_lease_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let queue_path = temp.path().join("queue.json");
+        let mut lease = SessionLease::start(&queue_path, None).unwrap();
+        lease.record.updated_at_millis -= 10_000;
+        std::fs::write(&lease.path, b"untouched").unwrap();
+
+        lease.refresh_if_due().unwrap();
+
+        assert_eq!(std::fs::read(&lease.path).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn refresh_if_due_rewrites_an_old_or_future_lease() {
+        let temp = tempfile::tempdir().unwrap();
+        let queue_path = temp.path().join("queue.json");
+        let mut lease = SessionLease::start(&queue_path, None).unwrap();
+
+        // A future timestamp is what a clock moved backwards leaves behind.
+        for updated_at_millis in [now_millis() - 21_000, now_millis() + 3_600_000] {
+            lease.record.updated_at_millis = updated_at_millis;
+            write_record_atomic(&lease.path, &lease.record).unwrap();
+
+            lease.refresh_if_due().unwrap();
+
+            let bytes = std::fs::read(&lease.path).unwrap();
+            let written: LeaseRecord = serde_json::from_slice(&bytes).unwrap();
+            assert!(now_millis().abs_diff(written.updated_at_millis) < 10_000);
+        }
+    }
+
+    #[test]
+    fn failed_refresh_is_not_retried_until_the_next_interval() {
+        let temp = tempfile::tempdir().unwrap();
+        let queue_path = temp.path().join("queue.json");
+        let mut lease = SessionLease::start(&queue_path, None).unwrap();
+        // A file where the lease directory belongs makes the write fail.
+        let dir = lease_dir(&queue_path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, b"").unwrap();
+        lease.record.updated_at_millis -= 21_000;
+        assert!(lease.refresh_if_due().is_err());
+        std::fs::remove_file(&dir).unwrap();
+
+        lease.refresh_if_due().unwrap();
+        assert!(!lease.path.exists());
+
+        lease.record.updated_at_millis -= 21_000;
+        lease.refresh_if_due().unwrap();
+        assert!(lease.path.exists());
     }
 }

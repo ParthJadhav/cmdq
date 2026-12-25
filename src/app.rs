@@ -493,7 +493,6 @@ pub fn run_with_config_exit_status(cfg: AppConfig, config: Config) -> Result<u32
     let mut paint_pending = false;
     let mut output_generation: u64 = 0;
     let mut last_queue_sync = Instant::now();
-    let mut last_session_lease_refresh = Instant::now();
     #[cfg(unix)]
     let mut terminal_input = crate::terminal_input::Reader::new((cols, rows));
     #[cfg(unix)]
@@ -638,11 +637,8 @@ pub fn run_with_config_exit_status(cfg: AppConfig, config: Config) -> Result<u32
             queued_count.store(state.queue.len(), Ordering::Release);
             sync_queue_from_disk_if_due(&mut state, &mut last_queue_sync);
         }
-        if last_session_lease_refresh.elapsed() >= crate::session_lease::REFRESH_INTERVAL {
-            last_session_lease_refresh = Instant::now();
-            if let Some(lease) = &mut session_lease {
-                let _ = lease.refresh();
-            }
+        if let Some(lease) = &mut session_lease {
+            let _ = lease.refresh_if_due();
         }
 
         paint_pending = screen.paint_panel(

@@ -34,6 +34,8 @@ release must be 0.5.0 or later:
   instead of a temporary copy.
 - Pasting several lines at a Bash 5.1+ prompt waits for Enter after a command
   has run, not only at the first prompt. The lines used to run at once.
+- An idle session writes its lease file every 20 seconds, not every second, so
+  a busy disk is less likely to delay typing.
 
 ## 0.4.1
 
