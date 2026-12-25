@@ -36,7 +36,7 @@ thiserror = "2"
 dirs = "7"
 unicode-width = "0.2"
 log = "0.4"
-env_logger = "0.11"
+env_logger = { version = "0.11", default-features = false }
 signal-hook = "0.4"
 fs2 = "0.4"
 

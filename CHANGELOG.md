@@ -35,6 +35,12 @@ release must be 0.5.0 or later:
 - Pasting several lines at a Bash 5.1+ prompt waits for Enter after a command
   has run, not only at the first prompt. The lines used to run at once.
 
+### Changed
+
+- The `cmdq` binary is about a third smaller. The corrupt-queue warning on
+  stderr no longer has a timestamp or colour, and a text filter in `RUST_LOG`
+  (after `/`) matches plain text instead of a regular expression.
+
 ## 0.4.1
 
 ### Fixed
