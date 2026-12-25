@@ -236,6 +236,7 @@ jobs:
     # with the full distribution profile in build-local-artifacts.
     env:
       CARGO_PROFILE_RELEASE_LTO: "off"
+      RUSTFLAGS: "-D warnings"
     needs: [plan, build-local-artifacts, build-global-artifacts]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.build-local-artifacts.result == 'success' && needs.build-global-artifacts.result == 'success' }}
     runs-on: ${{ matrix.os }}
@@ -255,7 +256,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      # Match the CI test job's flags and cache key. Let CI populate the
+      # dependency cache, including on the default branch for future PRs.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          save-if: "false"
       - uses: ./.github/actions/test-dependencies
         with:
           prebuild: archive
