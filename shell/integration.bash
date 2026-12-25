@@ -16,10 +16,11 @@ if [[ -z "$_CMDQ_DEBUG_TRAP_INSTALLED" ]]; then
         _cmdq_previous_debug_handler=${_cmdq_previous_debug_handler% DEBUG}
         eval "_CMDQ_PREVIOUS_DEBUG_HANDLER=${_cmdq_previous_debug_handler}"
     fi
+    # Guard in the trap: a function call per simple command makes loops crawl.
     if [[ -n "$_CMDQ_PREVIOUS_DEBUG_HANDLER" ]]; then
-        trap "${_CMDQ_PREVIOUS_DEBUG_HANDLER}; _cmdq_preexec" DEBUG
+        trap "${_CMDQ_PREVIOUS_DEBUG_HANDLER}; [[ -n \"\$_CMDQ_IN_CMD\" ]] || _cmdq_preexec" DEBUG
     else
-        trap "_cmdq_preexec" DEBUG
+        trap '[[ -n "$_CMDQ_IN_CMD" ]] || _cmdq_preexec' DEBUG
     fi
     unset _cmdq_previous_debug_trap _cmdq_previous_debug_handler _CMDQ_INSTALLING_DEBUG_TRAP
 fi

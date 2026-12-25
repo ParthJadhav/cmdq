@@ -34,6 +34,8 @@ release must be 0.5.0 or later:
   instead of a temporary copy.
 - Pasting several lines at a Bash 5.1+ prompt waits for Enter after a command
   has run, not only at the first prompt. The lines used to run at once.
+- Loops typed at a Bash prompt run much faster. A hook used to run in full for
+  every command inside the loop.
 
 ## 0.4.1
 
