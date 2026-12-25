@@ -74,8 +74,9 @@ the expected queue file or terminal state. In path-A tests, use
 `Harness::run_after_reserve` for output that requires a visible panel.
 Install dependencies from `.github/actions/test-dependencies/action.yml`;
 the suite uses bash, zsh, fish and interactive programs including Vim, less and
-tmux. That action uses apt on Linux, Homebrew on Apple Silicon and prebuilt
-MacPorts archives on Intel Macs, where Homebrew would build from source.
+tmux. That action uses apt on Linux and Homebrew on Apple Silicon. Intel Macs
+use binary-only MacPorts installs of bash and tmux and the checksum-pinned
+universal fish release, since MacPorts may lack a matching fish archive.
 On Intel Macs, CI and archive verification compile their test targets during
 MacPorts setup. Keep the action's `--no-run` targets in sync with the test
 commands in each workflow. Those commands still run after setup succeeds.

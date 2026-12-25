@@ -41,11 +41,21 @@ runs:
         curl --retry 3 --connect-timeout 20 --max-time 120 -fsSL https://distfiles.macports.org/MacPorts/MacPorts-2.12.7-15-Sequoia.pkg -o "$pkg"
         echo "87b2e87ed7adc4aca947b42eb7ff991614cc0edfccb486237f2bbc75f28aae63  $pkg" | shasum -a 256 -c -
         sudo installer -pkg "$pkg" -target /
-        sudo /opt/local/bin/port -N -b install fish bash tmux
+        sudo /opt/local/bin/port -N -b install bash tmux
         echo /opt/local/bin >> "$GITHUB_PATH"
-        /opt/local/bin/fish --version
         /opt/local/bin/bash --version
         /opt/local/bin/tmux -V
+
+        # The ports tree can advance before the Intel fish archive exists.
+        # Use the universal shell from fish's release without launching the app.
+        archive="$RUNNER_TEMP/fish.zip"
+        curl --retry 3 --connect-timeout 20 --max-time 120 -fsSL https://github.com/fish-shell/fish-shell/releases/download/4.10.0/fish-4.10.0.app.zip -o "$archive"
+        echo "4d57140838d1f05701c67bce1282c8dde1fc7d1f6ba5693e9dfe8ac14229ceb1  $archive" | shasum -a 256 -c -
+        unzip -q "$archive" -d "$RUNNER_TEMP"
+        fish_bin="$RUNNER_TEMP/fish-4.10.0.app/Contents/Resources/base/usr/local/bin"
+        "$fish_bin/fish" --version
+        echo "$fish_bin" >> "$GITHUB_PATH"
+
         if [[ -n "$PREBUILD" ]]; then
           trap - EXIT
           wait "$build_pid"
