@@ -47,6 +47,8 @@ on:
 
 concurrency:
   group: release-${{ github.ref }}
+  # Stop the outdated run when a pull request gets a new push. Tags are `push`
+  # events, so a release is never cancelled.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
