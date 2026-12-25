@@ -1,5 +1,10 @@
 name: Test dependencies
 description: Install every shell and interactive program required by the PTY tests.
+inputs:
+  prebuild:
+    description: Compile the ci or archive tests during Intel Mac setup
+    required: false
+    default: ""
 runs:
   using: composite
   steps:
@@ -16,8 +21,22 @@ runs:
     - name: Intel macOS shells and programs
       if: runner.os == 'macOS' && runner.arch == 'X64'
       shell: bash
+      env:
+        PREBUILD: ${{ inputs.prebuild }}
       run: |
         set -euo pipefail
+        # Rust compilation needs no test shells. Overlap it with MacPorts,
+        # then require both to succeed before running the tests as usual.
+        case "$PREBUILD" in
+          ci) cargo test --locked --release --all-features --no-run & ;;
+          archive) cargo test --locked --release --test shell_matrix --test binary_smoke --test path_a_smoke --no-run & ;;
+          "") ;;
+          *) echo "Unknown test suite: $PREBUILD" >&2; exit 1 ;;
+        esac
+        if [[ -n "$PREBUILD" ]]; then
+          build_pid=$!
+          trap 'kill "$build_pid" 2>/dev/null || true' EXIT
+        fi
         pkg="$RUNNER_TEMP/macports.pkg"
         curl --retry 3 --connect-timeout 20 --max-time 120 -fsSL https://distfiles.macports.org/MacPorts/MacPorts-2.12.7-15-Sequoia.pkg -o "$pkg"
         echo "87b2e87ed7adc4aca947b42eb7ff991614cc0edfccb486237f2bbc75f28aae63  $pkg" | shasum -a 256 -c -
@@ -27,3 +46,7 @@ runs:
         /opt/local/bin/fish --version
         /opt/local/bin/bash --version
         /opt/local/bin/tmux -V
+        if [[ -n "$PREBUILD" ]]; then
+          trap - EXIT
+          wait "$build_pid"
+        fi

@@ -61,6 +61,8 @@ jobs:
           toolchain: ${{ matrix.rust }}
       - uses: Swatinem/rust-cache@v2
       - uses: ./.github/actions/test-dependencies
+        with:
+          prebuild: ci
       - name: Test optimized binaries with real shells and PTYs
         env:
           CMDQ_REQUIRE_SHELL_MATRIX: "1"
