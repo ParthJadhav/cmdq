@@ -19,6 +19,11 @@ Homebrew publishing require the artifact checks; crates.io runs after that gate.
 
 CI tests optimized builds, formatting, Clippy, documentation, and the packaged
 crate. `CMDQ_REQUIRE_SHELL_MATRIX=1` makes missing supported shells a failure.
+Branch and PR tests skip link-time optimization (LTO) when building test
+executables. Tag CI uses the full release profile. On every archive check,
+the test drivers build without LTO and exercise the extracted distribution
+binary built with thin LTO. The installer and PTY checks run in parallel
+after checksum and version verification. Both must pass.
 
 The PTY suite checks actual file effects and command exit statuses, including:
 
