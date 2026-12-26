@@ -195,6 +195,18 @@ impl Session {
             String::from_utf8_lossy(&self.output)
         );
     }
+    // The prompt can share a PTY read with the previous command's end.
+    // Discard just the prefix so a redraw of the old prompt cannot match.
+    fn expect_prompt_after(&mut self, end: &[u8]) {
+        self.expect(end);
+        let offset = self
+            .output
+            .windows(end.len())
+            .position(|w| w == end)
+            .unwrap();
+        self.output.drain(..offset + end.len());
+        self.expect(b"MATRIX> ");
+    }
     fn drain(&mut self, duration: Duration) {
         let until = Instant::now() + duration;
         while Instant::now() < until {
@@ -277,8 +289,6 @@ fn simultaneous_sessions(shell: &str) {
     first.send(b"\x0b\x0b\x1bu");
     first.expect_queue(&first_path, |queue| queue.paused && queue.len() == 1);
     let first_saved = std::fs::read(&first_path).unwrap();
-    assert!(cmdq::queue::Queue::load_or_default(&first_path).paused);
-    assert_eq!(cmdq::queue::Queue::load_or_default(&first_path).len(), 1);
 
     let mut second = Session::new_in(shell, "PROMPT='MATRIX> '\n", dir.clone()).unwrap();
     let second_path = second.queue_path();
@@ -306,12 +316,10 @@ fn simultaneous_sessions(shell: &str) {
 
     second.send(b"\x0b\x0b");
     second.expect_queue(&second_path, |queue| queue.is_empty());
-    assert!(cmdq::queue::Queue::load_or_default(&second_path).is_empty());
     first.drain(UNCHANGED_WAIT);
     assert_eq!(std::fs::read(&first_path).unwrap(), first_saved);
     second.send(b"\x1bu\x18"); // Undo and start only the second session's queue.
     second.expect_file("second-result", "second");
-    second.drain(UNCHANGED_WAIT);
     first.drain(UNCHANGED_WAIT);
     assert!(!first.file("first-result").exists());
     assert!(!first.file("legacy-result").exists());
@@ -330,22 +338,30 @@ fn queue_lifecycle(shell: &str) {
     let Some(mut s) = Session::new(shell) else {
         return;
     };
-    s.command("sh -c 'sleep 2; exit 7'");
+    let queue = s.queue_path();
+    // Hold the failing command until both followers are durably queued.
+    s.command("sh -c 'until test -f fail-one; do sleep 0.02; done; exit 7'");
     s.expect(b"\x1b]133;C;cmdq=1");
     s.send(b"printf skipped > skipped\x1bs\r");
     s.send(b"printf dispatched > dispatched\r");
+    s.expect_queue(&queue, |q| q.len() == 2);
+    std::fs::write(s.file("fail-one"), b"").unwrap();
     s.expect_file("dispatched", "dispatched");
     assert!(
         !s.file("skipped").exists(),
         "conditional command ran after failure"
     );
     s.expect(b"\x1b]133;D;7;cmdq=1");
-    s.expect(b"\x1b]133;D;0;cmdq=1");
-    s.drain(Duration::from_millis(100));
-    s.command("sh -c 'sleep 2; exit 7'");
+    s.expect_prompt_after(b"\x1b]133;D;0;cmdq=1");
+    s.command("sh -c 'until test -f fail-two; do sleep 0.02; done; exit 7'");
     s.expect(b"\x1b]133;C;cmdq=1");
-    s.send(b"sh -c 'sleep 1; printf first > first'\r");
+    s.send(b"sh -c 'until test -f finish-first; do sleep 0.02; done; printf first > first'\r");
     s.send(b"sh -c 'test -f first && printf second > second'\x1bs\r");
+    s.expect_queue(&queue, |q| q.len() == 2);
+    std::fs::write(s.file("fail-two"), b"").unwrap();
+    s.expect_queue(&queue, |q| q.len() == 1);
+    assert!(!s.file("second").exists());
+    std::fs::write(s.file("finish-first"), b"").unwrap();
     s.expect_file("second", "second");
 }
 
@@ -420,7 +436,7 @@ fn direct_input(shell: &str) {
     s.drain(PANEL_WAIT);
     s.send(b"private-answer\r");
     s.expect_file("answer", "private-answer");
-    s.expect(b"\x1b]133;D;0;cmdq=1");
+    s.expect_prompt_after(b"\x1b]133;D;0;cmdq=1");
     let queue = std::fs::read_to_string(s.queue_path()).unwrap_or_default();
     assert!(!queue.contains("private-answer"));
     // A raw reader with no output also needs keys, including Ctrl-Q and Esc.
@@ -430,11 +446,11 @@ fn direct_input(shell: &str) {
     s.drain(PANEL_WAIT);
     s.send(b"\x11\x1b");
     s.expect_file("raw", "\x11\x1b");
-    s.expect(b"\x1b]133;D;0;cmdq=1");
+    s.expect_prompt_after(b"\x1b]133;D;0;cmdq=1");
     s.command("sh -c 'stty raw -echo; head -c 10 > keys; stty sane'");
     s.expect(b"\x1b]133;C;cmdq=1");
     s.expect_file("keys", "");
-    s.drain(Duration::from_millis(250));
+    s.drain(PANEL_WAIT);
     s.send(b"\x1bOA\x1b[15;2~");
     s.expect_file("keys", "\x1bOA\x1b[15;2~");
 }
@@ -922,9 +938,11 @@ fn editor_bug_bash(shell: &str) {
     s.drain(Duration::from_millis(150));
 
     // A bracketed multiline paste remains one command in every hosted shell.
-    s.command("sleep 2");
+    s.command("sh -c 'until test -f run-paste; do sleep 0.02; done'");
     s.expect(b"\x1b]133;C;cmdq=1");
     s.send(b"\x1b[200~sh -c 'cat > pasted <<EOF\nhello\nworld\nEOF'\x1b[201~\r");
+    s.expect_queue(&s.queue_path(), |q| q.len() == 1);
+    std::fs::write(s.file("run-paste"), b"").unwrap();
     s.expect_file("pasted", "hello\nworld\n");
     s.expect(b"\x1b]133;D;0;cmdq=1");
     s.drain(Duration::from_millis(150));
@@ -1034,7 +1052,11 @@ fn interrupt_resize_and_recover_in_all_shells() {
         };
         s.command("sleep 30");
         s.expect(b"\x1b]133;C;cmdq=1");
-        s.send(b"printf queued > queued\rprintf resized > resized");
+        let queue = s.queue_path();
+        s.send(b"printf queued > queued\r");
+        s.expect_queue(&queue, |q| q.len() == 1);
+        s.send(b"printf resized > resized");
+        s.expect(b"printf resized > resized");
         for (rows, cols) in [(8, 25), (2, 5), (40, 140), (30, 100)] {
             s._master
                 .resize(PtySize {
@@ -1047,13 +1069,15 @@ fn interrupt_resize_and_recover_in_all_shells() {
             s.drain(Duration::from_millis(100));
         }
         s.send(b"\x03");
-        s.expect(b"\x1b]133;D;130;cmdq=1");
-        s.drain(Duration::from_millis(200));
+        s.expect_prompt_after(b"\x1b]133;D;130;cmdq=1");
+        s.expect_queue(&queue, |q| q.paused && q.len() == 1);
         assert!(
             !s.file("queued").exists(),
             "{shell}: interruption dispatched the queue"
         );
-        s.send(b"\r\x18");
+        s.send(b"\r");
+        s.expect_queue(&queue, |q| q.paused && q.len() == 2);
+        s.send(b"\x18");
         s.expect_file("queued", "queued");
         s.expect_file("resized", "resized");
     }

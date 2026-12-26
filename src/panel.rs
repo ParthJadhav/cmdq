@@ -1069,40 +1069,6 @@ mod tests {
     }
 
     #[test]
-    fn hints_do_not_exceed_width_at_threshold() {
-        let queue = Queue::new();
-        let view = PanelState {
-            queue: &queue,
-            running: true,
-            force_queue: false,
-            passthrough_to_child: false,
-            child_input_prompt: false,
-            input_buffer: "",
-            input_cursor: 0,
-            editing_index: None,
-            conditional: false,
-            shell_input: false,
-            activity: None,
-            can_recover: false,
-            status: "",
-            status_kind: StatusKind::Notice,
-            pending_quit: false,
-            pending_clear: false,
-            show_help: false,
-            max_queue_visible: 8,
-        };
-        let mut out = Vec::new();
-
-        paint_hints(&mut out, &view, 72).unwrap();
-
-        let printable = strip_ansi(&String::from_utf8_lossy(&out));
-        assert!(
-            display_width(&printable) <= 72,
-            "hints should not wrap; printable={printable:?}"
-        );
-    }
-
-    #[test]
     fn hints_prioritize_program_input_over_sigquit() {
         let queue = Queue::new();
         let view = PanelState {
@@ -1283,7 +1249,7 @@ mod tests {
     fn narrow_hints_keep_whole_actions() {
         let queue = Queue::new();
         let view = view_with(&queue, true);
-        for cols in [40u16, 52, 60, 70, 87] {
+        for cols in [40u16, 52, 60, 70, 72, 87] {
             let mut out = Vec::new();
             paint_hints(&mut out, &view, cols).unwrap();
             let printable = strip_ansi(&String::from_utf8_lossy(&out));
