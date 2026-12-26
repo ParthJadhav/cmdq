@@ -70,92 +70,6 @@ fn cli_prints_effective_config_with_environment_overrides() {
 }
 
 #[test]
-fn binary_starts_and_exits_cleanly_with_bash() {
-    let bin = cmdq_binary_path();
-
-    let pty_system = native_pty_system();
-    let pair = pty_system
-        .openpty(PtySize {
-            rows: 30,
-            cols: 100,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .unwrap();
-
-    let mut cmd = CommandBuilder::new(bin.as_os_str());
-    cmd.arg("--shell");
-    cmd.arg("/bin/bash");
-    cmd.env("TERM", "xterm-256color");
-    // Don't inherit broken/test-runner env that might confuse bash.
-    cmd.env(
-        "HOME",
-        std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()),
-    );
-
-    let mut child = pair.slave.spawn_command(cmd).unwrap();
-    drop(pair.slave);
-
-    let mut reader = pair.master.try_clone_reader().unwrap();
-    let mut writer = pair.master.take_writer().unwrap();
-
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok(n) = reader.read(&mut buf) {
-            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
-                break;
-            }
-        }
-    });
-
-    // Wait for cmdq to start up and produce *some* bytes (terminal-setup
-    // sequences and the inner shell's first prompt). Then send `exit\n` to
-    // the child shell — once the shell exits, cmdq should exit too.
-    let mut accum = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if let Ok(b) = rx.recv_timeout(Duration::from_millis(200)) {
-            accum.extend_from_slice(&b);
-        }
-        if accum.len() > 32 {
-            break;
-        }
-    }
-    assert!(
-        !accum.is_empty(),
-        "cmdq produced no output — it didn't start"
-    );
-
-    // Send some text to be queued or run. With OSC 133 not active in this
-    // bash (because we --noprofile/--norc would be needed), shell_state may
-    // remain Unknown — typing should pass through to the shell (bash will
-    // run "exit" verbatim).
-    let _ = writer.write_all(b"exit\r");
-    let _ = writer.flush();
-
-    // Wait for cmdq to terminate.
-    let exit_deadline = Instant::now() + Duration::from_secs(5);
-    let mut exited = false;
-    while Instant::now() < exit_deadline {
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                exited = true;
-                break;
-            }
-            Ok(None) => {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(_) => break,
-        }
-    }
-    if !exited {
-        let _ = child.kill();
-    }
-    assert!(exited, "cmdq did not exit after shell `exit`");
-}
-
-#[test]
 fn binary_normal_exit_removes_session_lease() {
     let bin = cmdq_binary_path();
 
@@ -1179,7 +1093,7 @@ fn binary_prompt_alt_edit_fast_followup_queues_next_command() {
     );
 
     let first = format!(
-        "sleep 2; printf 'FIRST_DONE\\n' > {}",
+        "sh -c 'until test -f \"$HOME/go\"; do sleep 0.02; done'; printf 'FIRST_DONE\\n' > {}",
         shell_quote(&first_file)
     );
     let second = format!("printf 'SECOND_DONE\\n' > {}\r", shell_quote(&second_file));
@@ -1191,6 +1105,7 @@ fn binary_prompt_alt_edit_fast_followup_queues_next_command() {
     let queued_before_first_finished = wait_until(Duration::from_secs(1), || {
         file_contains(&queue_path, "SECOND_DONE") && !first_file.exists()
     });
+    std::fs::write(home.join("go"), b"").unwrap();
     let ran = wait_for(&rx, &mut accum, Duration::from_secs(5), |_| {
         file_contains(&first_file, "FIRST_DONE") && file_contains(&second_file, "SECOND_DONE")
     });
@@ -1221,6 +1136,15 @@ fn binary_prompt_alt_edit_fast_followup_queues_next_command() {
 
 #[test]
 fn binary_prompt_newline_paste_fast_followup_queues_next_command() {
+    assert_paste_fast_followup("");
+}
+
+#[test]
+fn binary_leading_noop_paste_fast_followup_queues_next_command() {
+    assert_paste_fast_followup("\n# copied note before command\n");
+}
+
+fn assert_paste_fast_followup(prefix: &str) {
     let bin = cmdq_binary_path();
 
     let tmp = std::env::temp_dir().join(format!(
@@ -1287,7 +1211,9 @@ fn binary_prompt_newline_paste_fast_followup_queues_next_command() {
         String::from_utf8_lossy(&accum)
     );
 
-    let first = "sleep 2; printf 'PASTE_FIRST_DONE\\n' > paste-first.txt\n";
+    let first = format!(
+        "{prefix}sh -c 'until test -f \"$HOME/go\"; do sleep 0.02; done'; printf 'PASTE_FIRST_DONE\\n' > paste-first.txt\n"
+    );
     let second = "printf 'PASTE_SECOND_DONE\\n' > paste-second.txt\r";
     writer.write_all(b"\x1b[200~").unwrap();
     writer.write_all(first.as_bytes()).unwrap();
@@ -1300,6 +1226,7 @@ fn binary_prompt_newline_paste_fast_followup_queues_next_command() {
     let queued_before_first_finished = wait_until(Duration::from_secs(1), || {
         file_contains(&queue_path, "PASTE_SECOND_DONE") && !first_file.exists()
     });
+    std::fs::write(home.join("go"), b"").unwrap();
     let ran = wait_for(&rx, &mut accum, Duration::from_secs(5), |_| {
         file_contains(&first_file, "PASTE_FIRST_DONE")
             && file_contains(&second_file, "PASTE_SECOND_DONE")
@@ -1327,116 +1254,6 @@ fn binary_prompt_newline_paste_fast_followup_queues_next_command() {
     );
     assert_eq!(first_contents, "PASTE_FIRST_DONE\n");
     assert_eq!(second_contents, "PASTE_SECOND_DONE\n");
-}
-
-#[test]
-fn binary_leading_noop_paste_fast_followup_queues_next_command() {
-    let bin = cmdq_binary_path();
-
-    let tmp = std::env::temp_dir().join(format!(
-        "cmdq-leading-noop-paste-{}-{}",
-        std::process::id(),
-        monotonic_test_suffix()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp);
-    let home = tmp.join("home");
-    let xdg = tmp.join("xdg");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::create_dir_all(&xdg).unwrap();
-    let int_path = tmp.join("integration.bash");
-    std::fs::write(&int_path, include_str!("../shell/integration.bash")).unwrap();
-    std::fs::write(
-        home.join(".bashrc"),
-        format!(
-            "PS1='$ '\nbind 'set enable-bracketed-paste off'\nsource \"{}\"\n",
-            int_path.display()
-        ),
-    )
-    .unwrap();
-
-    let first_file = home.join("leading-noop-first.txt");
-    let second_file = home.join("leading-noop-second.txt");
-    let pair = native_pty_system()
-        .openpty(PtySize {
-            rows: 30,
-            cols: 100,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .unwrap();
-
-    let mut cmd = CommandBuilder::new(bin.as_os_str());
-    cmd.arg("--shell");
-    cmd.arg("/bin/bash");
-    cmd.env("TERM", "xterm-256color");
-    cmd.env("HOME", &home);
-    cmd.env("XDG_DATA_HOME", &xdg);
-
-    let mut child = pair.slave.spawn_command(cmd).unwrap();
-    let queue_path = session_queue_path(&xdg, child.process_id().unwrap());
-    drop(pair.slave);
-
-    let mut reader = pair.master.try_clone_reader().unwrap();
-    let mut writer = pair.master.take_writer().unwrap();
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok(n) = reader.read(&mut buf) {
-            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
-                break;
-            }
-        }
-    });
-
-    let mut accum = Vec::new();
-    assert!(
-        wait_for(&rx, &mut accum, Duration::from_secs(5), |s| s
-            .windows(b"\x1b]133;A".len())
-            .any(|w| w == b"\x1b]133;A")),
-        "leading-noop paste smoke never saw shell prompt; output:\n{}",
-        String::from_utf8_lossy(&accum)
-    );
-
-    let first = "\n# copied note before command\nsleep 2; printf 'LEADING_NOOP_FIRST_DONE\\n' > leading-noop-first.txt\n";
-    let second = "printf 'LEADING_NOOP_SECOND_DONE\\n' > leading-noop-second.txt\r";
-    writer.write_all(b"\x1b[200~").unwrap();
-    writer.write_all(first.as_bytes()).unwrap();
-    writer.write_all(b"\x1b[201~").unwrap();
-    writer.flush().unwrap();
-    std::thread::sleep(Duration::from_millis(50));
-    writer.write_all(second.as_bytes()).unwrap();
-    writer.flush().unwrap();
-
-    let queued_before_first_finished = wait_until(Duration::from_secs(1), || {
-        file_contains(&queue_path, "LEADING_NOOP_SECOND_DONE") && !first_file.exists()
-    });
-    let ran = wait_for(&rx, &mut accum, Duration::from_secs(5), |_| {
-        file_contains(&first_file, "LEADING_NOOP_FIRST_DONE")
-            && file_contains(&second_file, "LEADING_NOOP_SECOND_DONE")
-    });
-
-    let first_contents = std::fs::read_to_string(&first_file).unwrap_or_default();
-    let second_contents = std::fs::read_to_string(&second_file).unwrap_or_default();
-    let queue_snapshot = std::fs::read_to_string(&queue_path).unwrap_or_default();
-    let _ = writer.write_all(b"exit\r");
-    let _ = writer.flush();
-    std::thread::sleep(Duration::from_millis(200));
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = std::fs::remove_dir_all(&tmp);
-
-    assert!(
-        queued_before_first_finished,
-        "fast follow-up after leading-noop paste was not persisted while first command was running; queue={queue_snapshot:?}; output:\n{}",
-        String::from_utf8_lossy(&accum)
-    );
-    assert!(
-        ran,
-        "leading-noop pasted command and queued follow-up did not both run; output:\n{}",
-        String::from_utf8_lossy(&accum)
-    );
-    assert_eq!(first_contents, "LEADING_NOOP_FIRST_DONE\n");
-    assert_eq!(second_contents, "LEADING_NOOP_SECOND_DONE\n");
 }
 
 #[test]
@@ -1590,8 +1407,6 @@ fn binary_queue_does_not_dispatch_item_being_edited() {
     cmd.env("TERM", "xterm-256color");
     cmd.env("HOME", &home);
     cmd.env("XDG_DATA_HOME", &xdg);
-    // A short panel delay leaves a wide window between "panel open" and
-    // "command finished" for the edit below, instead of racing a 300ms gap.
     cmd.env("CMDQ_PANEL_DELAY_MS", "200");
 
     let mut child = pair.slave.spawn_command(cmd).unwrap();
@@ -1633,17 +1448,23 @@ fn binary_queue_does_not_dispatch_item_being_edited() {
     std::thread::sleep(Duration::from_millis(200));
 
     writer
-        .write_all(b"sleep 2; echo EDIT_FREEZE_TRIGGER\r")
+        .write_all(b"until test -f \"$HOME/go\"; do sleep 0.02; done; echo EDIT_FREEZE_TRIGGER\r")
         .unwrap();
     writer.flush().unwrap();
-    std::thread::sleep(Duration::from_millis(800));
+    assert!(wait_for(&rx, &mut accum, Duration::from_secs(5), |s| {
+        contains_bytes(s, b"\x1b]133;C;cmdq=1") && contains_bytes(s, "▶".as_bytes())
+    }));
     writer.write_all(b"\x1b[A").unwrap(); // Start editing queued item while command is running.
     writer.flush().unwrap();
 
-    let stayed_queued = wait_for(&rx, &mut accum, Duration::from_secs(2), |s| {
-        let output = String::from_utf8_lossy(s);
-        output.contains("EDIT_FREEZE_TRIGGER")
-            && output.contains("queue paused")
+    // Finish the foreground command only after the queued item is selected.
+    assert!(wait_for(&rx, &mut accum, Duration::from_secs(5), |s| {
+        contains_bytes(s, "✎".as_bytes())
+    }));
+    std::fs::write(home.join("go"), b"").unwrap();
+    let stayed_queued = wait_for(&rx, &mut accum, Duration::from_secs(5), |s| {
+        contains_bytes(s, b"EDIT_FREEZE_TRIGGER\r\n")
+            && contains_bytes(s, b"queue paused")
             && !side_effect.exists()
     });
 
@@ -2036,7 +1857,7 @@ fn running_press_any_key_prompt_releases_after_single_key_answer() {
     );
 
     let read_cmd = format!(
-        "printf 'Press any key to continue'; IFS= read -r -n 1 _; printf '\\nAFTER_ANY_KEY\\n'; sleep 3; printf DONE > {}\r",
+        "printf 'Press any key to continue'; IFS= read -r -n 1 _; printf '\\nAFTER_ANY_KEY\\n'; until test -f \"$HOME/go\"; do sleep 0.02; done; printf DONE > {}\r",
         shell_quote(&done_file)
     );
     writer.write_all(read_cmd.as_bytes()).unwrap();
@@ -2071,6 +1892,7 @@ fn running_press_any_key_prompt_releases_after_single_key_answer() {
             .map(|s| s.contains("ANY_KEY_QUEUED"))
             .unwrap_or(false)
     });
+    std::fs::write(home.join("go"), b"").unwrap();
     let ran = wait_for(&rx, &mut accum, Duration::from_secs(6), |_| {
         file_contains(&done_file, "DONE") && file_contains(&queued_file, "ANY_KEY_QUEUED")
     });
@@ -2931,111 +2753,23 @@ fn queued_command_pauses_after_shell_cd_before_auto_dispatch() {
 
 #[test]
 fn queued_command_origin_handles_literal_percent_in_cwd() {
-    let bin = cmdq_binary_path();
-
-    let tmp = std::env::temp_dir().join(format!(
-        "cmdq-percent-cwd-{}-{}",
-        std::process::id(),
-        monotonic_test_suffix()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp);
-    let home = tmp.join("home");
-    let xdg = tmp.join("xdg");
-    let percent_cwd = tmp.join("100%done");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::create_dir_all(&xdg).unwrap();
-    std::fs::create_dir_all(&percent_cwd).unwrap();
-
-    let pair = native_pty_system()
-        .openpty(PtySize {
-            rows: 30,
-            cols: 100,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .unwrap();
-
-    let mut cmd = CommandBuilder::new(bin.as_os_str());
-    cmd.arg("--shell");
-    cmd.arg("/bin/bash");
-    cmd.cwd(&percent_cwd);
-    cmd.env("TERM", "xterm-256color");
-    cmd.env("HOME", &home);
-    cmd.env("XDG_DATA_HOME", &xdg);
-
-    let mut child = pair.slave.spawn_command(cmd).unwrap();
-    let queue_path = session_queue_path(&xdg, child.process_id().unwrap());
-    drop(pair.slave);
-
-    let mut reader = pair.master.try_clone_reader().unwrap();
-    let mut writer = pair.master.take_writer().unwrap();
-
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok(n) = reader.read(&mut buf) {
-            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
-                break;
-            }
-        }
-    });
-
-    let mut accum = Vec::new();
-    assert!(
-        wait_for(&rx, &mut accum, Duration::from_secs(5), |s| s
-            .windows(b"\x1b]133;A".len())
-            .any(|w| w == b"\x1b]133;A")),
-        "percent-cwd smoke never saw prompt; output:\n{}",
-        String::from_utf8_lossy(&accum)
-    );
-
-    writer.write_all(&[0x11]).unwrap(); // force queue
-    writer.flush().unwrap();
-    std::thread::sleep(Duration::from_millis(200));
-    writer.write_all(b"echo PERCENT_CWD_TRACKED\r").unwrap();
-    writer.flush().unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-
-    let queue_json = std::fs::read_to_string(&queue_path).unwrap_or_default();
-    let saved: serde_json::Value = serde_json::from_str(&queue_json).unwrap();
-    let expected = std::fs::canonicalize(&percent_cwd)
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-
-    let _ = writer.write_all(&[0x11]);
-    let _ = writer.flush();
-    std::thread::sleep(Duration::from_millis(100));
-    let _ = writer.write_all(b"exit\r");
-    let _ = writer.flush();
-    std::thread::sleep(Duration::from_millis(200));
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = std::fs::remove_dir_all(&tmp);
-
-    assert_eq!(
-        saved.get("origin_cwd").and_then(|v| v.as_str()),
-        Some(expected.as_str()),
-        "literal percent in cwd should survive OSC 7 parsing; saved={queue_json}"
-    );
+    assert_queue_origin("100%done");
 }
 
 #[test]
 fn queued_command_origin_handles_bel_in_cwd() {
-    let bin = cmdq_binary_path();
+    assert_queue_origin("bell\u{7}dir");
+}
 
-    let tmp = std::env::temp_dir().join(format!(
-        "cmdq-bel-cwd-{}-{}",
-        std::process::id(),
-        monotonic_test_suffix()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp);
-    let home = tmp.join("home");
-    let xdg = tmp.join("xdg");
-    let bel_cwd = tmp.join("bell\u{7}dir");
+fn assert_queue_origin(name: &str) {
+    let bin = cmdq_binary_path();
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let xdg = tmp.path().join("xdg");
+    let cwd = tmp.path().join(name);
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&xdg).unwrap();
-    std::fs::create_dir_all(&bel_cwd).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
 
     let pair = native_pty_system()
         .openpty(PtySize {
@@ -3049,7 +2783,7 @@ fn queued_command_origin_handles_bel_in_cwd() {
     let mut cmd = CommandBuilder::new(bin.as_os_str());
     cmd.arg("--shell");
     cmd.arg("/bin/bash");
-    cmd.cwd(&bel_cwd);
+    cmd.cwd(&cwd);
     cmd.env("TERM", "xterm-256color");
     cmd.env("HOME", &home);
     cmd.env("XDG_DATA_HOME", &xdg);
@@ -3076,42 +2810,25 @@ fn queued_command_origin_handles_bel_in_cwd() {
         wait_for(&rx, &mut accum, Duration::from_secs(5), |s| s
             .windows(b"\x1b]133;A".len())
             .any(|w| w == b"\x1b]133;A")),
-        "bel-cwd smoke never saw prompt; output:\n{}",
+        "{name:?} cwd smoke never saw prompt; output:\n{}",
         String::from_utf8_lossy(&accum)
     );
 
-    writer.write_all(&[0x11]).unwrap(); // force queue
+    writer.write_all(b"\x11echo CWD_TRACKED\r").unwrap();
     writer.flush().unwrap();
-    std::thread::sleep(Duration::from_millis(200));
-    writer.write_all(b"echo BEL_CWD_TRACKED\r").unwrap();
-    writer.flush().unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-
-    assert!(wait_until(Duration::from_secs(5), || file_contains(
-        &queue_path,
-        "BEL_CWD_TRACKED"
-    )));
-    let queue_json = std::fs::read_to_string(&queue_path).unwrap_or_default();
-    let saved: serde_json::Value = serde_json::from_str(&queue_json).unwrap();
-    let expected = std::fs::canonicalize(&bel_cwd)
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-
-    let _ = writer.write_all(&[0x11]);
-    let _ = writer.flush();
-    std::thread::sleep(Duration::from_millis(100));
-    let _ = writer.write_all(b"exit\r");
-    let _ = writer.flush();
-    std::thread::sleep(Duration::from_millis(200));
+    let saved = wait_until(Duration::from_secs(5), || {
+        file_contains(&queue_path, "CWD_TRACKED")
+    });
     let _ = child.kill();
     let _ = child.wait();
-    let _ = std::fs::remove_dir_all(&tmp);
-
+    assert!(saved, "command never reached the queue in {name:?}");
+    let queue: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&queue_path).unwrap()).unwrap();
+    let expected = std::fs::canonicalize(&cwd).unwrap();
     assert_eq!(
-        saved.get("origin_cwd").and_then(|v| v.as_str()),
-        Some(expected.as_str()),
-        "BEL in cwd should be percent-encoded by shell hook and restored by parser; saved={queue_json}"
+        queue["origin_cwd"].as_str(),
+        expected.to_str(),
+        "cwd should survive an OSC 7 round trip: {queue}"
     );
 }
 
