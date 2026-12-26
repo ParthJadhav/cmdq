@@ -15,6 +15,8 @@ release must be 0.5.0 or later:
 
 - Session-lease peer counting ignores other sessions' in-flight temp files, so
   a session is no longer counted twice or has its temp file removed as stale.
+- An idle session writes its lease file every 20 seconds, not every second, so
+  a busy disk is less likely to delay typing.
 - Bash's prompt-size reassert after a command runs after dispatch, so the shell
   never sees an extra panel-height resize while it reads a queued command.
 - Bash integration works when an existing `PROMPT_COMMAND` ends in `;`. It used
