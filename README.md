@@ -1,3 +1,5 @@
+<img src="https://raw.githubusercontent.com/ParthJadhav/cmdq/master/docs/cmdq.png" width="80" height="80" alt="" />
+
 # cmdq
 
 [![CI](https://github.com/ParthJadhav/cmdq/actions/workflows/ci.yml/badge.svg)](https://github.com/ParthJadhav/cmdq/actions/workflows/ci.yml)
