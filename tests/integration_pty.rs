@@ -414,6 +414,91 @@ fn bash_integration_preserves_existing_debug_trap() {
     let _ = child.wait();
 }
 
+/// The DEBUG trap fires for every simple command, so entering the hook function
+/// after the start marker is sent makes loops many times slower.
+#[test]
+fn bash_integration_skips_hook_function_once_command_started() {
+    let integration_path = write_temp_integration();
+    let dir = integration_path.parent().unwrap();
+    for (name, user_trap) in [("none", ""), ("user", "trap ': user-trap' DEBUG\n")] {
+        let rcfile = dir.join(format!("bashrc-debug-guard-{name}"));
+        std::fs::write(
+            &rcfile,
+            format!(
+                "PS1='$ '\n{user_trap}source \"{}\"\n",
+                integration_path.display()
+            ),
+        )
+        .unwrap();
+
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let mut cmd = CommandBuilder::new("/bin/bash");
+        cmd.arg("--noprofile");
+        cmd.arg("--rcfile");
+        cmd.arg(&rcfile);
+        cmd.arg("-i");
+        cmd.env("CMDQ_ACTIVE", "1");
+        cmd.env("TERM", "xterm-256color");
+
+        let mut child = pair.slave.spawn_command(cmd).unwrap();
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let mut writer = pair.master.take_writer().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut accum = Vec::new();
+        assert!(
+            wait_for_bytes(&rx, &mut accum, b"\x1b]133;B", Duration::from_secs(10)),
+            "{name}: no prompt; output:\n{}",
+            String::from_utf8_lossy(&accum)
+        );
+        accum.clear();
+        writer.write_all(b"set -x; : a; : b; set +x\n").unwrap();
+        writer.flush().unwrap();
+        let ended = wait_for_bytes(&rx, &mut accum, b"\x1b]133;D;0", Duration::from_secs(10));
+
+        // Kill rather than type `exit`, so a stuck shell cannot hang the suite.
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let output = String::from_utf8_lossy(&accum);
+        assert!(ended, "{name}: no command-end marker; output:\n{output}");
+        assert_eq!(
+            output.matches("\x1b]133;C").count(),
+            1,
+            "{name}: expected one command-start marker; output:\n{output}"
+        );
+        assert!(
+            output.contains("+ : a") && output.contains("+ : b"),
+            "{name}: commands were not traced; output:\n{output}"
+        );
+        assert_eq!(
+            output.contains("+ : user-trap"),
+            !user_trap.is_empty(),
+            "{name}: unexpected user DEBUG trap activity; output:\n{output}"
+        );
+        assert!(
+            !output.contains("_cmdq_preexec"),
+            "{name}: hook function ran after the command started; output:\n{output}"
+        );
+    }
+}
+
 #[test]
 fn bash_integration_accepts_prompt_command_with_trailing_semicolon() {
     let integration_path = write_temp_integration();
