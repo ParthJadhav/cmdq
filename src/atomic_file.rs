@@ -57,6 +57,41 @@ pub(crate) fn write(path: &Path, contents: &[u8], access: Access) -> Result<()> 
     })
 }
 
+/// Avoid replacing identical generated shell scripts on every launch.
+pub(crate) fn write_if_changed(path: &Path, contents: &[u8]) -> Result<()> {
+    if script_matches(path, contents).unwrap_or(false) {
+        return Ok(());
+    }
+    write(path, contents, Access::Inherit)
+}
+
+fn script_matches(path: &Path, contents: &[u8]) -> std::io::Result<bool> {
+    use std::io::Read;
+    let meta = path.symlink_metadata()?;
+    if !meta.is_file() || meta.len() != contents.len() as u64 {
+        return Ok(false);
+    }
+    // Replacing the source keeps zsh from using an older compiled script.
+    let mut compiled = path.as_os_str().to_owned();
+    compiled.push(".zwc");
+    if std::fs::exists(compiled)? {
+        return Ok(false);
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    let mut current = Vec::with_capacity(contents.len() + 1);
+    options
+        .open(path)?
+        .take(contents.len() as u64 + 1)
+        .read_to_end(&mut current)?;
+    Ok(current == contents)
+}
+
 /// Create a new directory `<base>/<prefix><pid>-<unique suffix>-<attempt>`
 /// that no other process or earlier call owns.
 pub(crate) fn create_unique_dir(base: &Path, prefix: &str) -> Result<PathBuf> {
@@ -134,6 +169,39 @@ mod tests {
             final_contents == first || final_contents == second,
             "final file contained a partial or mixed payload"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_if_changed_replaces_only_different_content() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("nested").join("integration.zsh");
+        let inode = || std::fs::metadata(&path).unwrap().ino();
+
+        write_if_changed(&path, b"source me\n").unwrap();
+        let first = inode();
+        write_if_changed(&path, b"source me\n").unwrap();
+        assert_eq!(inode(), first, "identical content was rewritten");
+
+        for stale in [&b"source it\n"[..], b"source", b"", b"source me\nmore\n"] {
+            std::fs::write(&path, stale).unwrap();
+            write_if_changed(&path, b"source me\n").unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"source me\n");
+        }
+        let entries = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
+        assert_eq!(entries, 1, "temp file left behind");
+
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        write_if_changed(&link, b"source me\n").unwrap();
+        assert!(link.symlink_metadata().unwrap().is_file());
+
+        std::fs::write(path.with_extension("zsh.zwc"), b"compiled").unwrap();
+        let first = inode();
+        write_if_changed(&path, b"source me\n").unwrap();
+        assert_ne!(inode(), first);
     }
 
     #[cfg(unix)]
