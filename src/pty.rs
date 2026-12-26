@@ -227,7 +227,7 @@ fn prepare_zdotdir(script: &Path) -> Result<PathBuf> {
          export _CMDQ_SYNTHETIC_ZDOTDIR _CMDQ_USER_ZDOTDIR\n\
          export ZDOTDIR=\"$_CMDQ_SYNTHETIC_ZDOTDIR\"\n"
     );
-    atomic_file::write(&zdotdir.join(".zshenv"), zshenv.as_bytes(), Access::Inherit)?;
+    atomic_file::write_if_changed(&zdotdir.join(".zshenv"), zshenv.as_bytes())?;
 
     // Source the user's file at top level, never from inside a function:
     // `typeset -U path PATH` or `typeset -U fpath` at the top of a zshrc
@@ -260,7 +260,7 @@ fn prepare_zdotdir(script: &Path) -> Result<PathBuf> {
             let script_q = shell_single_quote(script);
             content.push_str(&format!("[ -f {script_q} ] && source {script_q}\n"));
         }
-        atomic_file::write(dest, content.as_bytes(), Access::Inherit)
+        atomic_file::write_if_changed(dest, content.as_bytes())
     };
 
     mk(&zdotdir.join(".zprofile"), ".zprofile", false)?;

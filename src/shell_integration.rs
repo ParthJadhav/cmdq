@@ -153,7 +153,7 @@ fn data_dir() -> Result<PathBuf> {
 /// Write the integration snippet to `~/.local/share/cmdq/integration.<shell>`.
 pub fn write_integration_script(shell: ShellKind) -> Result<PathBuf> {
     let path = integration_script_path(shell)?;
-    atomic_file::write(&path, shell.snippet()?.as_bytes(), Access::Inherit)?;
+    atomic_file::write_if_changed(&path, shell.snippet()?.as_bytes())?;
     Ok(path)
 }
 
