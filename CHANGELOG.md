@@ -37,6 +37,12 @@ release must be 0.5.0 or later:
 - Loops typed at a Bash prompt run much faster. A hook used to run in full for
   every command inside the loop.
 
+### Changed
+
+- The `cmdq` binary is about a third smaller. The corrupt-queue warning on
+  stderr no longer has a timestamp or colour, and a text filter in `RUST_LOG`
+  (after `/`) matches plain text instead of a regular expression.
+
 ## 0.4.1
 
 ### Fixed
