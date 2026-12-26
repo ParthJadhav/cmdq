@@ -104,3 +104,20 @@ fn conditional_wide_draft_leaves_cursor_after_last_character() {
     assert!(output.contains("…ho漢字漢字"), "{output:?}");
     assert!(output.ends_with("\x1b[40;21H\x1b[?25h"), "{output:?}");
 }
+
+#[test]
+fn conditional_wide_draft_fits_with_cursor_inside() {
+    let queue = Queue::new();
+    let mut view = running(&queue);
+    view.input_buffer = "echo漢字";
+    view.conditional = true;
+    for (cursor, column) in [(0, 16), ("echo漢".len(), 22)] {
+        view.input_cursor = cursor;
+        let output = render(&view, 23);
+        assert!(output.contains("echo漢字"), "{output:?}");
+        assert!(
+            output.ends_with(&format!("\x1b[40;{column}H\x1b[?25h")),
+            "{output:?}"
+        );
+    }
+}

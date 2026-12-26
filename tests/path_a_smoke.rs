@@ -1494,16 +1494,31 @@ fn shell_quote(s: &str) -> String {
 
 #[test]
 fn panel_repaint_preserves_shell_color_between_writes() {
+    check_repaint_color(r"\033[31m", b"\x1b[31mfirst", true);
+}
+
+#[test]
+fn panel_repaint_respects_cursor_style_restore() {
+    check_repaint_color(r"\0337\033[31m\0338", b"\x1b8first", false);
+    check_repaint_color(r"\033[31m\0337\033[0m\0338", b"\x1b8first", true);
+}
+
+#[test]
+fn panel_repaint_respects_passthrough_style_reset() {
+    check_repaint_color(r"\033[31m\033[?1000h\033[0m\033[?1000l", b"first", false);
+}
+
+fn check_repaint_color(prefix: &str, first: &[u8], red: bool) {
     let h = Harness::spawn_configured("shellcolor", 30, 100, Some(150));
     let mut writer = h.writer();
     let mut output = Vec::new();
     h.run_after_reserve(
         &mut writer,
         &mut output,
-        r#"printf '\033[31mfirst'; while [ ! -f "$HOME/resume" ]; do sleep 0.02; done; printf 'second\033[0m'"#,
+        &format!(r#"printf '{prefix}first'; while [ ! -f "$HOME/resume" ]; do sleep 0.02; done; printf 'second\033[0m'"#),
     );
     let timeout = Duration::from_secs(5);
-    assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"\x1b[31mfirst")));
+    assert!(h.wait_for(&mut output, timeout, |s| contains(s, first)));
     let start = output.len();
     writer.write_all(b"draft").unwrap();
     writer.flush().unwrap();
@@ -1513,12 +1528,13 @@ fn panel_repaint_preserves_shell_color_between_writes() {
     let end = find_bytes(&output, b"second\x1b[0m").unwrap();
     let repaint = String::from_utf8_lossy(&output[start..end]);
     h.shutdown();
-    assert!(
+    assert_eq!(
         repaint
             .rsplit_once("\x1b[0m")
             .unwrap()
             .1
             .contains("\x1b[31m"),
+        red,
         "{repaint:?}"
     );
 }

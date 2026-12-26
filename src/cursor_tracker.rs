@@ -28,6 +28,7 @@ pub struct CursorTracker {
     state: State,
     csi: Vec<u8>,
     sgr: Vec<(u8, String)>,
+    saved_sgr: Vec<(u8, String)>,
     utf8: [u8; 4],
     utf8_len: usize,
     utf8_needed: usize,
@@ -44,6 +45,7 @@ impl CursorTracker {
             state: State::Ground,
             csi: Vec::new(),
             sgr: Vec::new(),
+            saved_sgr: Vec::new(),
             utf8: [0; 4],
             utf8_len: 0,
             utf8_needed: 0,
@@ -70,6 +72,13 @@ impl CursorTracker {
             self.col.min(self.cols.saturating_sub(1)),
             self.row.min(self.rows.saturating_sub(1)),
         )
+    }
+
+    /// Follow rendition changes on the main screen while a child owns the cursor.
+    pub fn feed_style(&mut self, bytes: &[u8]) {
+        let position = (self.col, self.row, self.saved);
+        self.feed(bytes);
+        (self.col, self.row, self.saved) = position;
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
@@ -140,9 +149,11 @@ impl CursorTracker {
                 }
                 b'7' => {
                     self.saved = Some(self.position());
+                    self.saved_sgr.clone_from(&self.sgr);
                     self.state = State::Ground;
                 }
                 b'8' => {
+                    self.sgr.clone_from(&self.saved_sgr);
                     if let Some((col, row)) = self.saved {
                         self.col = col.min(self.cols.saturating_sub(1));
                         self.row = row.min(self.rows.saturating_sub(1));
