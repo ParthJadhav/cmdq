@@ -292,15 +292,16 @@ pub fn paint(
 
     out.queue(Hide)?;
 
-    if view.show_help {
+    let input_col = if view.show_help {
         paint_help(out, top, panel_height, total_cols)?;
+        None
     } else {
-        paint_normal(out, view, top, panel_height, total_cols)?;
-    }
+        let col = paint_normal(out, view, top, panel_height, total_cols)?;
+        cursor_in_input.then_some(col)
+    };
 
-    if cursor_in_input && !view.show_help {
+    if let Some(cursor_col) = input_col {
         let input_row = top + panel_height.saturating_sub(1);
-        let (_, cursor_col) = input_line(view, total_cols as usize);
         let col = (cursor_col as u16).min(total_cols.saturating_sub(1));
         out.queue(MoveTo(col, input_row))?;
         out.queue(Show)?;
@@ -322,7 +323,7 @@ fn paint_normal(
     top: u16,
     panel_height: u16,
     total_cols: u16,
-) -> io::Result<()> {
+) -> io::Result<usize> {
     let mut row = top;
 
     let list_capacity = panel_height.saturating_sub(3 + notice_rows(view, panel_height)) as usize;
@@ -387,7 +388,7 @@ fn paint_normal(
 
     out.queue(MoveTo(0, row))?;
     out.queue(Clear(ClearType::CurrentLine))?;
-    let (line, _) = input_line(view, total_cols as usize);
+    let (line, cursor_col) = input_line(view, total_cols as usize);
     let typing_above = view.passthrough_to_child || view.shell_input || view.child_input_prompt;
     if typing_above {
         out.queue(SetForegroundColor(Color::Grey))?;
@@ -407,7 +408,7 @@ fn paint_normal(
     }
     out.queue(ResetColor)?;
 
-    Ok(())
+    Ok(cursor_col)
 }
 
 fn queue_window_start(view: &PanelState<'_>, list_capacity: usize) -> usize {
