@@ -377,10 +377,9 @@ mod tests {
     }
 
     #[test]
-    fn snippets_are_non_empty_and_have_osc_133() {
+    fn snippets_have_shell_markers_and_escape_cwd() {
         for s in [ShellKind::Zsh, ShellKind::Bash, ShellKind::Fish] {
             let snip = s.snippet().unwrap();
-            assert!(!snip.is_empty(), "{:?}", s);
             assert!(snip.contains("133;C"), "{:?} missing C marker", s);
             assert!(snip.contains("133;D"), "{:?} missing D marker", s);
             assert!(snip.contains("133;A"), "{:?} missing A marker", s);

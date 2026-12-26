@@ -348,25 +348,19 @@ mod tests {
     }
 
     #[test]
-    fn detects_alt_screen_enter_1049() {
-        assert_eq!(ev(b"\x1b[?1049h"), vec![Event::AltScreenEnter]);
-    }
-
-    #[test]
-    fn detects_alt_screen_exit_1049() {
-        assert_eq!(ev(b"\x1b[?1049l"), vec![Event::AltScreenExit]);
-    }
-
-    #[test]
-    fn detects_legacy_47() {
-        assert_eq!(ev(b"\x1b[?47h"), vec![Event::AltScreenEnter]);
-        assert_eq!(ev(b"\x1b[?47l"), vec![Event::AltScreenExit]);
-    }
-
-    #[test]
-    fn detects_legacy_1047() {
-        assert_eq!(ev(b"\x1b[?1047h"), vec![Event::AltScreenEnter]);
-        assert_eq!(ev(b"\x1b[?1047l"), vec![Event::AltScreenExit]);
+    fn detects_alt_screen_modes() {
+        for mode in [47, 1047, 1049] {
+            assert_eq!(
+                ev(format!("\x1b[?{mode}h").as_bytes()),
+                vec![Event::AltScreenEnter],
+                "{mode}"
+            );
+            assert_eq!(
+                ev(format!("\x1b[?{mode}l").as_bytes()),
+                vec![Event::AltScreenExit],
+                "{mode}"
+            );
+        }
     }
 
     #[test]
@@ -473,14 +467,6 @@ mod tests {
     }
 
     #[test]
-    fn back_to_back_enter_exit() {
-        // Cycle through alt screen — useful for fzf which enters and exits
-        // quickly. Each transition should be reported.
-        let bytes = b"\x1b[?1049h some output \x1b[?1049l";
-        assert_eq!(ev(bytes), vec![Event::AltScreenEnter, Event::AltScreenExit]);
-    }
-
-    #[test]
     fn reports_offsets_for_same_chunk_events() {
         let mut d = Detector::new();
         let bytes = b"before\x1b[?1049hinside\x1b[?1049lafter";
@@ -503,12 +489,12 @@ mod tests {
     }
 
     #[test]
-    fn malformed_sequences_do_not_panic() {
-        let _ = ev(b"\x1b[?");
-        let _ = ev(b"\x1b[?;;;;;");
-        let _ = ev(b"\x1b[?abc");
-        let _ = ev(b"\x1b\x1b\x1b[?1049h");
-        let _ = ev(&[0xFF; 1024]);
+    fn malformed_sequences_do_not_change_modes() {
+        assert!(ev(b"\x1b[?").is_empty());
+        assert!(ev(b"\x1b[?;;;;;").is_empty());
+        assert!(ev(b"\x1b[?abc").is_empty());
+        assert!(ev(&[0xFF; 1024]).is_empty());
+        assert_eq!(ev(b"\x1b\x1b\x1b[?1049h"), vec![Event::AltScreenEnter]);
     }
 
     #[test]
