@@ -735,7 +735,8 @@ fn input_line(view: &PanelState<'_>, cols: usize) -> (String, usize) {
     let prefix_width = display_width(&prompt);
     let (display, cursor) = display_control_chars_with_cursor(view.input_buffer, view.input_cursor);
     let remaining = cols.saturating_sub(prefix_width);
-    let (text, offset) = input_window(&display, cursor, remaining);
+    // Leave a cell after the visible suffix, even when it ends in a wide glyph.
+    let (text, offset) = input_window(&display, cursor, remaining.saturating_sub(1));
     let text = if view.input_buffer.is_empty() {
         clip_to_width("Next command…", remaining)
     } else {

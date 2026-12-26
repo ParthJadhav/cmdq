@@ -27,6 +27,7 @@ pub struct CursorTracker {
     saved: Option<(u16, u16)>,
     state: State,
     csi: Vec<u8>,
+    sgr: Vec<(u8, String)>,
     utf8: [u8; 4],
     utf8_len: usize,
     utf8_needed: usize,
@@ -42,6 +43,7 @@ impl CursorTracker {
             saved: None,
             state: State::Ground,
             csi: Vec::new(),
+            sgr: Vec::new(),
             utf8: [0; 4],
             utf8_len: 0,
             utf8_needed: 0,
@@ -247,7 +249,66 @@ impl CursorTracker {
         }
     }
 
+    pub fn shell_style(&self) -> impl Iterator<Item = &[u8]> {
+        self.sgr.iter().map(|(_, sequence)| sequence.as_bytes())
+    }
+
+    // Keep only the latest setting per attribute so long-running commands
+    // can change colors indefinitely without growing a replay log.
+    fn record_style(&mut self) {
+        if !self
+            .csi
+            .iter()
+            .all(|b| matches!(b, b'0'..=b'9' | b';' | b':'))
+        {
+            return;
+        }
+        let mut params = std::str::from_utf8(&self.csi).unwrap().split(';');
+        while let Some(param) = params.next() {
+            let code = param.split(':').next().unwrap();
+            let Ok(code) = (if code.is_empty() { "0" } else { code }).parse::<u8>() else {
+                return;
+            };
+            let key = match code {
+                0 => {
+                    self.sgr.clear();
+                    continue;
+                }
+                30..=39 | 90..=97 => 38,
+                40..=49 | 100..=107 => 48,
+                59 => 58,
+                _ => code,
+            };
+            let mut sequence = format!("\x1b[{param}");
+            // Semicolon RGB and palette components belong to the color,
+            // including zero values that would otherwise reset all styles.
+            if matches!(code, 38 | 48 | 58) && !param.contains(':') {
+                let Some(mode @ ("2" | "5")) = params.next() else {
+                    return;
+                };
+                sequence.push(';');
+                sequence.push_str(mode);
+                for _ in 0..if mode == "2" { 3 } else { 1 } {
+                    let Some(component) = params.next() else {
+                        return;
+                    };
+                    sequence.push(';');
+                    sequence.push_str(component);
+                }
+            }
+            self.sgr.retain(|(k, _)| *k != key);
+            if !matches!(code, 39 | 49 | 59) {
+                sequence.push('m');
+                self.sgr.push((key, sequence));
+            }
+        }
+    }
+
     fn finish_csi(&mut self, final_byte: u8) {
+        if final_byte == b'm' {
+            self.record_style();
+            return;
+        }
         let params = parse_params(&self.csi);
         match final_byte {
             b'A' => self.row = self.row.saturating_sub(param_or(&params, 0, 1)),

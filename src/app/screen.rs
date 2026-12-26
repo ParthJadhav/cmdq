@@ -304,6 +304,10 @@ impl Screen {
         if self.paint.at.elapsed() < PANEL_MIN_REPAINT_INTERVAL {
             return Ok(true);
         }
+        // Isolate the panel without overwriting the child's ESC 7 save slot.
+        if self.cursor.shell_style().next().is_some() {
+            self.out.write_all(b"\x1b[0m")?;
+        }
         panel::paint(
             &mut self.out,
             view,
@@ -313,6 +317,9 @@ impl Screen {
             cursor_in_input,
             self.cursor.position(),
         )?;
+        for style in self.cursor.shell_style() {
+            self.out.write_all(style)?;
+        }
         self.paint.painted(key);
         Ok(false)
     }

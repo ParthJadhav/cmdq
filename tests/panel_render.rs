@@ -88,3 +88,19 @@ fn help_reserves_and_reflows_only_painted_rows() {
     assert_eq!(panel::panel_height(&view, 10), 8);
     assert_eq!(panel::reflowed_panel_height(&view, 21, 100, 80), 22);
 }
+
+#[test]
+fn conditional_wide_draft_leaves_cursor_after_last_character() {
+    let mut queue = Queue::new();
+    let draft = "echo漢字漢字";
+    queue.push(draft, true);
+    let mut view = running(&queue);
+    view.editing_index = Some(0);
+    view.input_buffer = draft;
+    view.input_cursor = draft.len();
+    view.conditional = true;
+    let output = render(&view, 21);
+    assert_eq!(output.matches(" ✎  if ✓ ").count(), 2);
+    assert!(output.contains("…ho漢字漢字"), "{output:?}");
+    assert!(output.ends_with("\x1b[40;21H\x1b[?25h"), "{output:?}");
+}
