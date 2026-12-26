@@ -10,6 +10,9 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+
 pub enum Input {
     Event(Event),
     Reply(Vec<u8>),
@@ -17,6 +20,7 @@ pub enum Input {
 
 pub struct Reader {
     buffer: Vec<u8>,
+    paste_search_start: usize,
     pending_since: Instant,
     size: (u16, u16),
     second_escape: bool,
@@ -33,6 +37,7 @@ impl Reader {
     pub fn new(size: (u16, u16)) -> Self {
         Self {
             buffer: Vec::new(),
+            paste_search_start: 0,
             pending_since: Instant::now(),
             size,
             second_escape: false,
@@ -160,6 +165,7 @@ impl Reader {
     fn take_cursor_report(&mut self) -> Option<(u16, u16)> {
         let (range, position) = find_cursor_report(&self.buffer)?;
         self.buffer.drain(range);
+        self.paste_search_start = 0;
         Some(position)
     }
 
@@ -167,6 +173,7 @@ impl Reader {
         if self.buffer.is_empty() {
             return None;
         }
+        let paste_search_start = std::mem::take(&mut self.paste_search_start);
         // Esc Esc must remain two Esc keys; interpreting the second as an
         // Alt prefix would steal the next typed character from the editor.
         if self.second_escape || self.buffer.starts_with(b"\x1b\x1b") {
@@ -177,10 +184,14 @@ impl Reader {
                 crossterm::event::KeyCode::Esc.into(),
             )));
         }
-        let length = token_length(&self.buffer).or_else(|| {
-            let paste = self.buffer.starts_with(b"\x1b[200~");
+        let length = token_length(&self.buffer, paste_search_start).or_else(|| {
+            if self.buffer.starts_with(PASTE_START) {
+                // Only a partial end marker can straddle the next read.
+                self.paste_search_start = self.buffer.len() - (PASTE_END.len() - 1);
+                return None;
+            }
             let delay = if self.buffer == b"\x1b" { 40 } else { 600 };
-            (!paste && self.pending_since.elapsed() >= Duration::from_millis(delay))
+            (self.pending_since.elapsed() >= Duration::from_millis(delay))
                 .then_some(self.buffer.len())
         })?;
         let bytes: Vec<_> = self.buffer.drain(..length).collect();
@@ -206,13 +217,13 @@ fn find_cursor_report(bytes: &[u8]) -> Option<(std::ops::Range<usize>, (u16, u16
     while start + 1 < bytes.len() {
         // Paste text and string replies may contain bytes that look like a
         // CPR. Only reports outside those tokens answer our cursor query.
-        if bytes[start..].starts_with(b"\x1b[200~")
+        if bytes[start..].starts_with(PASTE_START)
             || matches!(
                 &bytes[start..start + 2],
                 b"\x1b]" | b"\x1bP" | b"\x1b_" | b"\x1b^"
             )
         {
-            start += token_length(&bytes[start..])?;
+            start += token_length(&bytes[start..], 0)?;
             continue;
         }
         if bytes[start] != 0x1b || bytes[start + 1] != b'[' {
@@ -241,7 +252,7 @@ fn find_cursor_report(bytes: &[u8]) -> Option<(std::ops::Range<usize>, (u16, u16
     None
 }
 
-fn token_length(bytes: &[u8]) -> Option<usize> {
+fn token_length(bytes: &[u8], paste_search_start: usize) -> Option<usize> {
     let first = *bytes.first()?;
     if first != 0x1b {
         let width = match first {
@@ -258,11 +269,12 @@ fn token_length(bytes: &[u8]) -> Option<usize> {
             if bytes.starts_with(b"\x1b[[") {
                 return (bytes.len() >= 4).then_some(4);
             }
-            if bytes.starts_with(b"\x1b[200~") {
-                return bytes[6..]
-                    .windows(6)
-                    .position(|w| w == b"\x1b[201~")
-                    .map(|end| end + 12);
+            if bytes.starts_with(PASTE_START) {
+                let start = paste_search_start.max(PASTE_START.len());
+                return bytes[start..]
+                    .windows(PASTE_END.len())
+                    .position(|w| w == PASTE_END)
+                    .map(|end| start + end + PASTE_END.len());
             }
             if bytes.starts_with(b"\x1b[M") {
                 return (bytes.len() >= 6).then_some(6);
@@ -284,7 +296,7 @@ fn token_length(bytes: &[u8]) -> Option<usize> {
             (bytes.len() >= 1024 * 1024).then_some(bytes.len())
         }
         0x1b => Some(1),
-        _ => token_length(&bytes[1..]).map(|length| length + 1),
+        _ => token_length(&bytes[1..], 0).map(|length| length + 1),
     }
 }
 
@@ -312,6 +324,28 @@ mod tests {
                 reader.buffer.extend_from_slice(&reply[split..]);
                 assert!(matches!(reader.take(), Some(Input::Reply(bytes)) if bytes == reply));
             }
+        }
+    }
+
+    #[test]
+    fn fragmented_paste_resumes_at_the_first_possible_end_marker() {
+        let text = "some text\x1b[12;40R\x1b[201";
+        for split in 0..PASTE_END.len() {
+            let mut reader = Reader::new((80, 24));
+            reader.buffer.extend_from_slice(PASTE_START);
+            reader.buffer.extend_from_slice(text.as_bytes());
+            reader.buffer.extend_from_slice(&PASTE_END[..split]);
+            for _ in 0..2 {
+                assert!(reader.take().is_none());
+                assert_eq!(reader.paste_search_start, reader.buffer.len() - 5);
+            }
+            reader.buffer.extend_from_slice(&PASTE_END[split..]);
+            reader.buffer.extend_from_slice(b"\x1b[200~\x1b[201~x");
+            assert!(matches!(reader.take(), Some(Input::Event(Event::Paste(s))) if s == text));
+            assert!(matches!(reader.take(), Some(Input::Event(Event::Paste(s))) if s.is_empty()));
+            assert!(
+                matches!(reader.take(), Some(Input::Event(Event::Key(key))) if key.code == KeyCode::Char('x'))
+            );
         }
     }
 
