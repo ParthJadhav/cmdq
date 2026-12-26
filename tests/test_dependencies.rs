@@ -67,17 +67,26 @@ fn intel_macs_install_verified_prebuilt_shells() {
     };
 
     line("set -euo pipefail");
-    let verify = step
-        .lines()
-        .position(|line| {
-            line.trim()
-                .strip_prefix("echo \"")
-                .and_then(|rest| rest.strip_suffix(r#"  $pkg" | shasum -a 256 -c -"#))
-                .is_some_and(|sha| sha.len() == 64 && sha.chars().all(|c| c.is_ascii_hexdigit()))
-        })
-        .unwrap_or_else(|| panic!("Intel step does not verify a pinned SHA-256:\n{step}"));
+    let verify = |file: &str| {
+        let suffix = format!(r#"  ${file}" | shasum -a 256 -c -"#);
+        step.lines()
+            .position(|line| {
+                line.trim()
+                    .strip_prefix("echo \"")
+                    .and_then(|rest| rest.strip_suffix(&suffix))
+                    .is_some_and(|sha| {
+                        sha.len() == 64 && sha.chars().all(|c| c.is_ascii_hexdigit())
+                    })
+            })
+            .unwrap_or_else(|| {
+                panic!("Intel step does not verify a pinned SHA-256 for {file}:\n{step}")
+            })
+    };
     let install = line(r#"sudo installer -pkg "$pkg" -target /"#);
-    assert!(verify < install, "checksum must be verified before install");
+    assert!(
+        verify("pkg") < install,
+        "checksum must be verified before install"
+    );
 
     // `-b` makes a missing archive an error instead of a source build.
     let ports: Vec<_> = step
@@ -85,11 +94,13 @@ fn intel_macs_install_verified_prebuilt_shells() {
         .map(str::trim)
         .filter(|line| line.contains("bin/port "))
         .collect();
-    assert_eq!(
-        ports,
-        ["sudo /opt/local/bin/port -N -b install fish bash tmux"]
-    );
+    assert_eq!(ports, ["sudo /opt/local/bin/port -N -b install bash tmux"]);
     line(r#"echo /opt/local/bin >> "$GITHUB_PATH""#);
+
+    let extract = line(r#"unzip -q "$archive" -d "$RUNNER_TEMP""#);
+    assert!(verify("archive") < extract, "verify fish before extraction");
+    assert!(extract < line(r#""$fish_bin/fish" --version"#));
+    line(r#"echo "$fish_bin" >> "$GITHUB_PATH""#);
 }
 
 /// The lines of `job` in a workflow, without its `  job:` header.
