@@ -255,6 +255,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: ./.github/actions/test-dependencies
+        with:
+          prebuild: archive
       - uses: actions/download-artifact@v8
         with:
           pattern: artifacts-*
