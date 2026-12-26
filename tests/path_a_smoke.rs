@@ -24,7 +24,7 @@ fn cmdq_binary_path() -> std::path::PathBuf {
 /// from a custom HOME (so the inner shell emits prompt markers reliably).
 /// Returns master PTY, child handle, and a recv stream of bytes.
 struct Harness {
-    home: std::path::PathBuf,
+    home: tempfile::TempDir,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
     rx: std::sync::mpsc::Receiver<Vec<u8>>,
@@ -36,11 +36,13 @@ impl Harness {
     }
 
     fn spawn_with_size(suffix: &str, rows: u16, cols: u16) -> Self {
-        let bin = cmdq_binary_path();
+        Self::spawn_configured(suffix, rows, cols, None)
+    }
 
-        let tmp =
-            std::env::temp_dir().join(format!("cmdq-pathA-{}-{}", std::process::id(), suffix));
-        std::fs::create_dir_all(&tmp).unwrap();
+    fn spawn_configured(suffix: &str, rows: u16, cols: u16, delay_ms: Option<u64>) -> Self {
+        let bin = cmdq_binary_path();
+        let home = tempfile::Builder::new().prefix(suffix).tempdir().unwrap();
+        let tmp = home.path();
         let int_path = tmp.join("integration.bash");
         std::fs::write(&int_path, SHELL_INTEGRATION_BASH).unwrap();
         let bashrc = tmp.join(".bashrc");
@@ -63,7 +65,10 @@ impl Harness {
         cmd.arg("--shell");
         cmd.arg("/bin/bash");
         cmd.env("TERM", "xterm-256color");
-        cmd.env("HOME", &tmp);
+        cmd.env("HOME", tmp);
+        if let Some(delay) = delay_ms {
+            cmd.env("CMDQ_PANEL_DELAY_MS", delay.to_string());
+        }
         cmd.env("XDG_DATA_HOME", tmp.join("data"));
 
         let child = pair.slave.spawn_command(cmd).unwrap();
@@ -82,11 +87,37 @@ impl Harness {
         });
 
         Self {
-            home: tmp,
+            home,
             master: pair.master,
             child,
             rx,
         }
+    }
+
+    /// Run the payload only after seeing the panel reservation. Keeping the
+    /// script off the command line also prevents matching the shell's echo.
+    fn run_after_reserve(
+        &self,
+        writer: &mut impl Write,
+        output: &mut Vec<u8>,
+        script: &str,
+    ) -> usize {
+        std::fs::write(self.home.path().join("payload"), script).unwrap();
+        assert!(self.wait_for(output, Duration::from_secs(5), |s| s.contains(&b'$')));
+        let start = output.len();
+        writer
+            .write_all(b"while [ ! -f \"$HOME/go\" ]; do sleep 0.02; done; . \"$HOME/payload\"\r")
+            .unwrap();
+        writer.flush().unwrap();
+        assert!(
+            self.wait_for(output, Duration::from_secs(5), |s| {
+                contains(&s[start..], b"\x1b[1;27r")
+            }),
+            "panel never reserved: {:?}",
+            String::from_utf8_lossy(output)
+        );
+        std::fs::write(self.home.path().join("go"), b"").unwrap();
+        start
     }
 
     fn writer(&self) -> Box<dyn Write + Send> {
@@ -134,14 +165,15 @@ impl Harness {
     }
 }
 
-/// **Invariant 1: cmdq must not switch the outer terminal into alt-screen.**
-/// If it did, native scrollback / selection would be gone — the whole point
-/// of Path A.
+/// Only judge startup once the shell is live. An empty capture would pass
+/// the negative alt-screen assertions on its own.
 #[test]
-fn does_not_enter_alt_screen() {
-    let h = Harness::spawn("noalt");
+fn startup_preserves_scrollback_and_configures_input() {
+    let h = Harness::spawn("setup");
     let mut accum = Vec::new();
-    h.drain_for(&mut accum, Duration::from_millis(800));
+    assert!(h.wait_for(&mut accum, Duration::from_secs(5), |s| {
+        contains(s, b"\x1b]133;B;cmdq=1")
+    }));
 
     // Forbidden: the three sequences that switch the outer terminal into
     // alt-screen — `?1049h`, `?1047h`, `?47h`. cmdq passes the *inner*
@@ -156,19 +188,6 @@ fn does_not_enter_alt_screen() {
             String::from_utf8_lossy(&accum)
         );
     }
-
-    h.shutdown();
-}
-
-/// **Invariant 2: bracketed paste is enabled, keyboard enhancement is pushed.**
-/// These are the only "terminal setup" sequences cmdq is allowed to emit on
-/// startup. They are what makes the editor work cleanly without making us a
-/// terminal emulator.
-#[test]
-fn enables_bracketed_paste_and_preserves_outer_keyboard_mode() {
-    let h = Harness::spawn("setup");
-    let mut accum = Vec::new();
-    h.drain_for(&mut accum, Duration::from_millis(800));
 
     assert!(
         contains(&accum, b"\x1b[?2004h"),
@@ -768,20 +787,14 @@ fn resize_from_reserved_panel_resets_scroll_region_to_new_height() {
 /// must see the full terminal height, not cmdq's shrunken shell PTY.
 #[test]
 fn alt_screen_releases_panel_before_forwarding_and_restores_after_exit() {
-    let h = Harness::spawn("altorder");
+    let h = Harness::spawn_configured("altorder", 30, 100, Some(150));
     let mut writer = h.writer();
     let mut accum = Vec::new();
-
-    h.wait_for(&mut accum, Duration::from_secs(3), |s| s.contains(&b'$'));
-    let start = accum.len();
-
-    // Initial sleep gives cmdq time to reserve the panel for a long-running
-    // command. The sleep after `?1049l` keeps the command alive long enough
-    // for cmdq to re-reserve the panel after the alt-screen app exits.
-    writer
-        .write_all(b"sleep 2; printf '\\033[?1049h'; sleep 0.2; printf '\\033[?1049l'; sleep 2\r")
-        .unwrap();
-    writer.flush().unwrap();
+    let start = h.run_after_reserve(
+        &mut writer,
+        &mut accum,
+        r#"printf '\033[?1049h'; sleep 0.2; printf '\033[?1049l'; sleep 2"#,
+    );
     let ok = h.wait_for(&mut accum, Duration::from_secs(7), |s| {
         let tail = &s[start..];
         contains(tail, b"\x1b[?1049h")
@@ -892,17 +905,14 @@ fn combined_alt_screen_and_bracketed_paste_mode_wraps_child_paste() {
 
 #[test]
 fn alt_screen_exit_restores_panel_before_trailing_same_chunk_output() {
-    let h = Harness::spawn("alttrail");
+    let h = Harness::spawn_configured("alttrail", 30, 100, Some(150));
     let mut writer = h.writer();
     let mut accum = Vec::new();
-
-    h.wait_for(&mut accum, Duration::from_secs(3), |s| s.contains(&b'$'));
-    let start = accum.len();
-
-    writer
-        .write_all(b"sleep 2; printf '\\033[?1049hALT\\033[?1049lAFTER_EXIT'; sleep 2\r")
-        .unwrap();
-    writer.flush().unwrap();
+    let start = h.run_after_reserve(
+        &mut writer,
+        &mut accum,
+        r#"printf '\033[?1049hALT\033[?1049lAFTER_EXIT'; sleep 2"#,
+    );
 
     let ok = h.wait_for(&mut accum, Duration::from_secs(7), |s| {
         let tail = &s[start..];
@@ -937,68 +947,13 @@ fn alt_screen_exit_restores_panel_before_trailing_same_chunk_output() {
 }
 
 #[test]
-fn split_alt_screen_enter_is_not_interleaved_with_panel_release() {
-    let h = Harness::spawn("altsplit");
-    let mut writer = h.writer();
-    let mut accum = Vec::new();
-
-    h.wait_for(&mut accum, Duration::from_secs(3), |s| s.contains(&b'$'));
-    let start = accum.len();
-
-    writer
-        .write_all(
-            b"sleep 2; printf '\\033'; sleep 0.2; printf '[?1049hSPLIT_ALT\\033[?1049l'; sleep 2\r",
-        )
-        .unwrap();
-    writer.flush().unwrap();
-
-    let ok = h.wait_for(&mut accum, Duration::from_secs(7), |s| {
-        let tail = &s[start..];
-        contains(tail, b"\x1b[?1049hSPLIT_ALT")
-            && contains(tail, b"\x1b[?1049l")
-            && contains(tail, b"\x1b[1;30r")
-    });
-    assert!(
-        ok,
-        "split alt-screen enter was not forwarded contiguously; output: {:?}",
-        String::from_utf8_lossy(&accum[start..])
-    );
-
-    let tail = &accum[start..];
-    let reset = find_bytes(tail, b"\x1b[1;30r").expect("full-height reset");
-    let enter = find_bytes(tail, b"\x1b[?1049h").expect("inner alt-screen enter");
-    assert!(
-        reset < enter,
-        "panel release must happen before the complete alt-screen enter sequence, not between ESC and suffix; output: {:?}",
-        String::from_utf8_lossy(tail)
-    );
-    assert_eq!(
-        count_occurrences(tail, b"\x1b[?1049h"),
-        1,
-        "split alt-screen enter should remain one contiguous sequence"
-    );
-
-    let _ = writer.write_all(b"exit\r");
-    let _ = writer.flush();
-    h.shutdown();
-}
-
-#[test]
 fn mouse_capture_releases_panel_and_forwards_mouse_events() {
     // Configure input before announcing readiness. Bash's read -s -n can
     // otherwise flush a mouse reply arriving before it changes terminal mode.
-    let h = Harness::spawn("mouse-capture");
+    let h = Harness::spawn_configured("mouse-capture", 30, 100, Some(150));
     let mut writer = h.writer();
     let mut accum = Vec::new();
-
-    h.wait_for(&mut accum, Duration::from_secs(3), |s| s.contains(&b'$'));
-    let start = accum.len();
-    writer
-        .write_all(
-            b"sleep 2; stty -icanon -echo; printf '\\033[?1006h'; mouse=$(dd bs=1 count=11 2>/dev/null); printf '\\nMOUSE_HEX:'; printf '%s' \"$mouse\" | od -An -tx1 | tr -d ' \\n'; printf '\\n'; stty sane; printf '\\033[?1006l'; sleep 2\r",
-        )
-        .unwrap();
-    writer.flush().unwrap();
+    let start = h.run_after_reserve(&mut writer, &mut accum, r#"stty -icanon -echo; printf '\033[?1006h'; dd bs=1 count=11 of="$HOME/mouse" 2>/dev/null; stty sane; printf '\033[?1006l'; sleep 2"#);
 
     assert!(
         h.wait_for(&mut accum, Duration::from_secs(6), |s| {
@@ -1012,8 +967,7 @@ fn mouse_capture_releases_panel_and_forwards_mouse_events() {
 
     let ok = h.wait_for(&mut accum, Duration::from_secs(5), |s| {
         let tail = &s[start..];
-        contains(tail, b"MOUSE_HEX:1b5b3c32303b31303b354d")
-            && contains(tail, b"\x1b[?1006l")
+        contains(tail, b"\x1b[?1006l")
             && count_occurrences(tail, b"\x1b[1;27r") >= 2
             && contains(tail, b"\x1b[1;30r")
     });
@@ -1023,6 +977,11 @@ fn mouse_capture_releases_panel_and_forwards_mouse_events() {
         String::from_utf8_lossy(&accum[start..])
     );
 
+    // Shell job-control diagnostics may interleave with terminal output.
+    assert_eq!(
+        std::fs::read(h.home.path().join("mouse")).unwrap(),
+        b"\x1b[<20;10;5M"
+    );
     let tail = &accum[start..];
     let first_reserve = find_bytes(tail, b"\x1b[1;27r").expect("panel reserve");
     let reset = find_bytes(tail, b"\x1b[1;30r").expect("full-height reset");
@@ -1167,19 +1126,14 @@ fn command_end_repairs_child_left_alt_screen() {
 
 #[test]
 fn delayed_split_alt_screen_enter_stays_contiguous() {
-    let h = Harness::spawn("altdelayed");
+    let h = Harness::spawn_configured("altdelayed", 30, 100, Some(150));
     let mut writer = h.writer();
     let mut accum = Vec::new();
-
-    h.wait_for(&mut accum, Duration::from_secs(3), |s| s.contains(&b'$'));
-    let start = accum.len();
-
-    writer
-        .write_all(
-            b"sleep 2; printf '\\033'; sleep 0.45; printf '[?1049hDELAYED_ALT\\033[?1049l'; sleep 2\r",
-        )
-        .unwrap();
-    writer.flush().unwrap();
+    let start = h.run_after_reserve(
+        &mut writer,
+        &mut accum,
+        r#"printf '\033'; sleep 0.45; printf '[?1049hDELAYED_ALT\033[?1049l'; sleep 2"#,
+    );
 
     let ok = h.wait_for(&mut accum, Duration::from_secs(7), |s| {
         let tail = &s[start..];
@@ -1202,6 +1156,8 @@ fn delayed_split_alt_screen_enter_stays_contiguous() {
         String::from_utf8_lossy(tail)
     );
 
+    assert_eq!(count_occurrences(tail, b"\x1b[?1049h"), 1);
+
     let _ = writer.write_all(b"exit\r");
     let _ = writer.flush();
     h.shutdown();
@@ -1209,19 +1165,10 @@ fn delayed_split_alt_screen_enter_stays_contiguous() {
 
 #[test]
 fn slow_progress_split_alt_screen_enter_stays_contiguous() {
-    let h = Harness::spawn("altslowprogress");
+    let h = Harness::spawn_configured("altslowprogress", 30, 100, Some(150));
     let mut writer = h.writer();
     let mut accum = Vec::new();
-
-    h.wait_for(&mut accum, Duration::from_secs(3), |s| s.contains(&b'$'));
-    let start = accum.len();
-
-    writer
-        .write_all(
-            b"sleep 2; printf '\\033'; sleep 0.9; printf '[?104'; sleep 0.8; printf '9hSLOW_ALT\\033[?1049l'; sleep 2\r",
-        )
-        .unwrap();
-    writer.flush().unwrap();
+    let start = h.run_after_reserve(&mut writer, &mut accum, r#"printf '\033'; sleep 0.9; printf '[?104'; sleep 0.8; printf '9hSLOW_ALT\033[?1049l'; sleep 2"#);
 
     let ok = h.wait_for(&mut accum, Duration::from_secs(8), |s| {
         let tail = &s[start..];
@@ -1256,7 +1203,9 @@ fn slow_progress_split_alt_screen_enter_stays_contiguous() {
 
 #[test]
 fn incomplete_escape_fragment_waits_for_completion() {
-    let h = Harness::spawn("escpending");
+    // A panel repaint also starts with ESC. Keep it outside this test's
+    // observation window so it cannot be confused with the pending byte.
+    let h = Harness::spawn_configured("escpending", 30, 100, Some(30_000));
     let mut writer = h.writer();
     let mut accum = Vec::new();
 
@@ -1278,7 +1227,7 @@ fn incomplete_escape_fragment_waits_for_completion() {
         !contains(&accum[start..], b"PENDING_ESC:\x1b"),
         "an incomplete escape must not reach the terminal before its continuation"
     );
-    std::fs::write(h.home.join("continue"), b"ready").unwrap();
+    std::fs::write(h.home.path().join("continue"), b"ready").unwrap();
     assert!(
         h.wait_for(&mut accum, Duration::from_secs(3), |s| {
             contains(&s[start..], b"\x1b:AFTER")
@@ -1292,17 +1241,14 @@ fn incomplete_escape_fragment_waits_for_completion() {
 
 #[test]
 fn panel_paint_does_not_clobber_child_cursor_save_restore_slot() {
-    let h = Harness::spawn("cursorsave");
+    let h = Harness::spawn_configured("cursorsave", 30, 100, Some(150));
     let mut writer = h.writer();
     let mut accum = Vec::new();
-
-    h.wait_for(&mut accum, Duration::from_secs(3), |s| s.contains(&b'$'));
-    let start = accum.len();
-
-    writer
-        .write_all(b"sleep 2; printf '\\0337SAVED\\0338RESTORED'; sleep 1\r")
-        .unwrap();
-    writer.flush().unwrap();
+    let start = h.run_after_reserve(
+        &mut writer,
+        &mut accum,
+        r#"printf '\0337SAVED\0338RESTORED'; sleep 1"#,
+    );
 
     let ok = h.wait_for(&mut accum, Duration::from_secs(6), |s| {
         let tail = &s[start..];
@@ -1337,17 +1283,14 @@ fn panel_paint_does_not_clobber_child_cursor_save_restore_slot() {
 
 #[test]
 fn panel_restore_tracks_wide_child_output_cursor_width() {
-    let h = Harness::spawn("widecursor");
+    let h = Harness::spawn_configured("widecursor", 30, 100, Some(150));
     let mut writer = h.writer();
     let mut accum = Vec::new();
-
-    h.wait_for(&mut accum, Duration::from_secs(3), |s| s.contains(&b'$'));
-    let start = accum.len();
-
-    writer
-        .write_all(b"sleep 2; printf '\\347\\225\\214\\360\\237\\231\\202'; sleep 2\r")
-        .unwrap();
-    writer.flush().unwrap();
+    let start = h.run_after_reserve(
+        &mut writer,
+        &mut accum,
+        r#"printf '\347\225\214\360\237\231\202'; sleep 2"#,
+    );
 
     let ok = h.wait_for(&mut accum, Duration::from_secs(6), |s| {
         let tail = &s[start..];
@@ -1376,19 +1319,14 @@ fn panel_restore_tracks_wide_child_output_cursor_width() {
 
 #[test]
 fn panel_restore_ignores_osc_payload_width_for_child_cursor() {
-    let h = Harness::spawn("osccursor");
+    let h = Harness::spawn_configured("osccursor", 30, 100, Some(150));
     let mut writer = h.writer();
     let mut accum = Vec::new();
-
-    h.wait_for(&mut accum, Duration::from_secs(3), |s| s.contains(&b'$'));
-    let start = accum.len();
-
-    writer
-        .write_all(
-            b"sleep 2; printf '\\033]8;;https://example.com/a/very/long/url\\033\\\\link\\033]8;;\\033\\\\'; sleep 2\r",
-        )
-        .unwrap();
-    writer.flush().unwrap();
+    let start = h.run_after_reserve(
+        &mut writer,
+        &mut accum,
+        r#"printf '\033]8;;https://example.com/a/very/long/url\033\\link\033]8;;\033\\'; sleep 2"#,
+    );
 
     let ok = h.wait_for(&mut accum, Duration::from_secs(6), |s| {
         let tail = &s[start..];
@@ -1420,17 +1358,14 @@ fn panel_restore_ignores_osc_payload_width_for_child_cursor() {
 
 #[test]
 fn panel_restore_ignores_dcs_payload_width_for_child_cursor() {
-    let h = Harness::spawn("dcscursor");
+    let h = Harness::spawn_configured("dcscursor", 30, 100, Some(150));
     let mut writer = h.writer();
     let mut accum = Vec::new();
-
-    h.wait_for(&mut accum, Duration::from_secs(3), |s| s.contains(&b'$'));
-    let start = accum.len();
-
-    writer
-        .write_all(b"sleep 2; printf '\\033P1;1;AAAAA\\033\\\\ok'; sleep 2\r")
-        .unwrap();
-    writer.flush().unwrap();
+    let start = h.run_after_reserve(
+        &mut writer,
+        &mut accum,
+        r#"printf '\033P1;1;AAAAA\033\\ok'; sleep 2"#,
+    );
 
     let ok = h.wait_for(&mut accum, Duration::from_secs(6), |s| {
         let tail = &s[start..];

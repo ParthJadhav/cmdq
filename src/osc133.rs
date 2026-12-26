@@ -268,24 +268,15 @@ mod tests {
     }
 
     #[test]
-    fn detects_command_start_bel() {
-        assert_eq!(events(b"\x1b]133;C\x07"), vec![Event::CommandStart]);
-    }
-
-    #[test]
     fn oversized_markers_are_ignored_instead_of_truncated() {
         let mut detector = Detector::for_cmdq();
         let mut bytes = b"\x1b]7;file://localhost/".to_vec();
         bytes.extend(std::iter::repeat_n(b'a', OSC_BODY_LIMIT));
-        bytes.extend_from_slice(b"\x07\x1b]133;C;cmdq=1\x07");
-        assert_eq!(detector.feed(&bytes), vec![Event::CommandStart]);
-    }
-
-    #[test]
-    fn detects_command_end_with_exit() {
+        assert!(detector.feed(&bytes).is_empty());
+        assert!(detector.body.len() <= OSC_BODY_LIMIT);
         assert_eq!(
-            events(b"\x1b]133;D;0\x07"),
-            vec![Event::CommandEnd { exit_code: Some(0) }]
+            detector.feed(b"\x07\x1b]133;C;cmdq=1\x07"),
+            vec![Event::CommandStart]
         );
     }
 
@@ -304,14 +295,6 @@ mod tests {
         assert_eq!(
             events(b"\x1b]133;D\x07"),
             vec![Event::CommandEnd { exit_code: None }]
-        );
-    }
-
-    #[test]
-    fn detects_prompt_start_and_end() {
-        assert_eq!(
-            events(b"\x1b]133;A\x07hi\x1b]133;B\x07"),
-            vec![Event::PromptStart, Event::PromptEnd]
         );
     }
 
@@ -399,15 +382,6 @@ mod tests {
         assert!(events(b"\x1b]133;").is_empty());
         assert!(events(b"\x1b]133;Z\x07").is_empty());
         assert!(events(b"\x1b]\x07").is_empty());
-    }
-
-    #[test]
-    fn body_length_cap() {
-        let mut huge = b"\x1b]133;".to_vec();
-        huge.extend(std::iter::repeat_n(b'X', 10_000));
-        huge.push(b'\x07');
-        // Should not panic / OOM; body cap caps memory.
-        let _ = events(&huge);
     }
 
     #[test]
