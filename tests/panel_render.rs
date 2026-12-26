@@ -111,9 +111,14 @@ fn conditional_wide_draft_fits_with_cursor_inside() {
     let mut view = running(&queue);
     view.input_buffer = "echo漢字";
     view.conditional = true;
-    for (cursor, column) in [(0, 16), ("echo漢".len(), 22)] {
+    for (width, cursor, column) in [
+        (23, 0, 16),
+        (23, "echo漢".len(), 22),
+        (22, 0, 10),
+        (22, "echo漢".len(), 16),
+    ] {
         view.input_cursor = cursor;
-        let output = render(&view, 23);
+        let output = render(&view, width);
         assert!(output.contains("echo漢字"), "{output:?}");
         assert!(
             output.ends_with(&format!("\x1b[40;{column}H\x1b[?25h")),

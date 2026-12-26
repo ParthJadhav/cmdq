@@ -133,7 +133,24 @@ impl Screen {
         self.set_layout(PanelLayout::Hidden)
     }
 
+    // Erases and scrolling can inherit a child background just like printed text.
+    // Avoid ESC 7, which would overwrite the child's saved cursor and style.
+    fn begin_panel_output(&mut self) -> Result<()> {
+        if self.cursor.shell_style().next().is_some() {
+            self.out.write_all(b"\x1b[0m")?;
+        }
+        Ok(())
+    }
+
+    fn restore_shell_style(&mut self) -> Result<()> {
+        for style in self.cursor.shell_style() {
+            self.out.write_all(style)?;
+        }
+        Ok(())
+    }
+
     fn transition(&mut self, desired: PanelLayout) -> Result<()> {
+        self.begin_panel_output()?;
         let (rows, cols) = (self.rows, self.cols);
         let shell_cursor = self.cursor.position();
         if let PanelLayout::Reserved { height } = self.layout {
@@ -151,6 +168,7 @@ impl Screen {
         if let PanelLayout::Reserved { height } = desired {
             panel::reserve(&mut self.out, height, rows, cols, shell_cursor)?;
         }
+        self.restore_shell_style()?;
         self.layout = desired;
         Ok(())
     }
@@ -258,6 +276,7 @@ impl Screen {
         if old_reserved {
             panel::restore_full_screen(&mut self.out, new_rows)?;
             if shrinking {
+                self.begin_panel_output()?;
                 let (col, row) = clear_reflowed_panel_after_shrink(
                     &mut self.out,
                     reflowed_panel_rows,
@@ -265,6 +284,7 @@ impl Screen {
                     new_rows,
                     self.cursor.position(),
                 )?;
+                self.restore_shell_style()?;
                 self.cursor.set_size(new_cols, new_rows);
                 self.cursor.set_position(col, row);
                 self.deferred_panel_reflow_rows =
@@ -275,7 +295,9 @@ impl Screen {
             && let Some(reflow_rows) = self.deferred_panel_reflow_rows.take()
         {
             panel::restore_full_screen(&mut self.out, new_rows)?;
+            self.begin_panel_output()?;
             clear_reappeared_panel_rows(&mut self.out, reflow_rows, old_rows, new_rows)?;
+            self.restore_shell_style()?;
             let (col, row) = self.cursor.position();
             self.cursor.set_size(new_cols, new_rows);
             self.cursor
@@ -309,10 +331,7 @@ impl Screen {
         if self.paint.at.elapsed() < PANEL_MIN_REPAINT_INTERVAL {
             return Ok(true);
         }
-        // Isolate the panel without overwriting the child's ESC 7 save slot.
-        if self.cursor.shell_style().next().is_some() {
-            self.out.write_all(b"\x1b[0m")?;
-        }
+        self.begin_panel_output()?;
         panel::paint(
             &mut self.out,
             view,
@@ -322,9 +341,7 @@ impl Screen {
             cursor_in_input,
             self.cursor.position(),
         )?;
-        for style in self.cursor.shell_style() {
-            self.out.write_all(style)?;
-        }
+        self.restore_shell_style()?;
         self.paint.painted(key);
         Ok(false)
     }
@@ -523,6 +540,9 @@ fn restore_terminal_display(out: &mut impl Write, state: TerminalRestoreState) -
         PanelLayout::Reserved { height } => height,
         PanelLayout::Hidden => 0,
     };
+    if height > 0 {
+        out.write_all(b"\x1b[0m")?;
+    }
     panel::release(out, height, rows)
 }
 

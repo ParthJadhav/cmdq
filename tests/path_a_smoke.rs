@@ -1505,6 +1505,7 @@ fn panel_repaint_respects_cursor_style_restore() {
 
 #[test]
 fn panel_repaint_respects_passthrough_style_reset() {
+    check_repaint_color(r"\033[31m\033[?1000h\033[?1000l", b"first", true);
     check_repaint_color(r"\033[31m\033[?1000h\033[0m\033[?1000l", b"first", false);
 }
 
@@ -1537,4 +1538,53 @@ fn check_repaint_color(prefix: &str, first: &[u8], red: bool) {
         red,
         "{repaint:?}"
     );
+}
+
+#[test]
+fn panel_repaint_respects_terminal_reset() {
+    check_repaint_color(r"\033[31m\033[!p", b"\x1b[!pfirst", false);
+    check_repaint_color(r"\033[31m\033c", b"\x1bcfirst", false);
+}
+
+#[test]
+fn panel_help_clears_rows_without_shell_background() {
+    let h = Harness::spawn_configured("helpcolor", 30, 100, Some(150));
+    let mut writer = h.writer();
+    let mut output = Vec::new();
+    h.run_after_reserve(
+        &mut writer,
+        &mut output,
+        r#"printf '\033[41mfirst'; while [ ! -f "$HOME/resume" ]; do sleep 0.02; done; printf 'second\033[0m'"#,
+    );
+    let timeout = Duration::from_secs(5);
+    assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"\x1b[41mfirst")));
+    writer.write_all(b"\x1bOP").unwrap();
+    writer.flush().unwrap();
+    assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"close help")));
+    let start = output.len();
+    writer.write_all(b"\x1bOP").unwrap();
+    writer.flush().unwrap();
+    assert!(h.wait_for(&mut output, timeout, |s| contains(
+        &s[start..],
+        b"Type above"
+    )));
+    std::fs::write(h.home.path().join("resume"), b"").unwrap();
+    assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"second\x1b[0m")));
+    h.shutdown();
+    let end = find_bytes(&output, b"second\x1b[0m").unwrap();
+    let stream = String::from_utf8_lossy(&output[..end]);
+    let mut background = false;
+    let mut erased = 0;
+    for seq in stream.split("\x1b[").skip(1) {
+        if seq.starts_with("41m") {
+            background = true;
+        } else if seq.starts_with("0m") || seq.starts_with("49m") {
+            background = false;
+        } else if seq.starts_with("2K") {
+            assert!(!background, "panel erased with shell background");
+            erased += 1;
+        }
+    }
+    assert!(erased >= 21);
+    assert!(background, "shell background was not restored");
 }

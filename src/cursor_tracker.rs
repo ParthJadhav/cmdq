@@ -147,6 +147,10 @@ impl CursorTracker {
                 b'P' | b'_' | b'^' | b'X' => {
                     self.state = State::String;
                 }
+                b'c' => {
+                    // RIS
+                    *self = Self::new(self.cols, self.rows);
+                }
                 b'7' => {
                     self.saved = Some(self.position());
                     self.saved_sgr.clone_from(&self.sgr);
@@ -316,6 +320,12 @@ impl CursorTracker {
     }
 
     fn finish_csi(&mut self, final_byte: u8) {
+        if final_byte == b'p' && self.csi == b"!" {
+            // DECSTR resets rendition without moving the cursor.
+            self.sgr.clear();
+            self.saved_sgr.clear();
+            return;
+        }
         if final_byte == b'm' {
             self.record_style();
             return;
