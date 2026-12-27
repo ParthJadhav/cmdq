@@ -26,7 +26,8 @@ use crossterm::{
     style::{Attribute, Color, Print, SetAttribute, SetForegroundColor},
     terminal::{Clear, ClearType},
 };
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use crate::queue::Queue;
 
@@ -830,10 +831,6 @@ fn ansi_display_width(bytes: &[u8]) -> usize {
     display_width(&printable)
 }
 
-fn char_width(c: char) -> usize {
-    UnicodeWidthChar::width(c).unwrap_or(0)
-}
-
 fn display_control_chars(s: &str) -> String {
     display_control_chars_with_cursor(s, s.len()).0
 }
@@ -870,13 +867,13 @@ fn clip_to_width(s: &str, max_width: usize) -> String {
     } else {
         let mut out = String::new();
         let mut width = 0;
-        for c in s.chars() {
-            let cw = char_width(c);
+        for glyph in s.graphemes(true) {
+            let cw = display_width(glyph);
             if width + cw > max_width {
                 break;
             }
             width += cw;
-            out.push(c);
+            out.push_str(glyph);
         }
         out
     }
@@ -912,36 +909,21 @@ fn input_window(buffer: &str, cursor: usize, max_width: usize) -> (String, usize
 
     if before_width >= max_width {
         let suffix_budget = max_width.saturating_sub(1);
-        let mut suffix = String::new();
+        let mut start = before.len();
         let mut suffix_width = 0;
-        for c in before.chars().rev() {
-            let cw = char_width(c);
-            if suffix_width + cw > suffix_budget {
+        for (index, glyph) in before.grapheme_indices(true).rev() {
+            suffix_width += display_width(glyph);
+            if suffix_width > suffix_budget {
                 break;
             }
-            suffix_width += cw;
-            suffix.insert(0, c);
+            start = index;
         }
-        let mut visible = String::from("…");
-        visible.push_str(&suffix);
-        return (visible, 1 + suffix_width);
+        let visible = format!("…{}", &before[start..]);
+        let offset = display_width(&visible);
+        return (visible, offset);
     }
 
-    let remaining = max_width.saturating_sub(before_width);
-    if remaining == 0 {
-        return (before.to_string(), before_width);
-    }
-    let tail_budget = remaining.saturating_sub(1);
-    let mut tail = String::new();
-    let mut tail_width = 0;
-    for c in after.chars() {
-        let cw = char_width(c);
-        if tail_width + cw > tail_budget {
-            break;
-        }
-        tail_width += cw;
-        tail.push(c);
-    }
+    let tail = clip_to_width(after, max_width - before_width - 1);
     let mut visible = before.to_string();
     visible.push_str(&tail);
     visible.push('…');

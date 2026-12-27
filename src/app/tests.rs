@@ -3340,3 +3340,12 @@ fn csi_restore_recovers_position_and_rendition() {
     cursor.feed(b"\x1b[32m\x1b[s\x1b[0m\x1b[u");
     assert_eq!(cursor.shell_style().collect::<Vec<_>>(), [b"\x1b[32m"]);
 }
+
+#[test]
+fn nul_inside_csi_preserves_colors_and_resets() {
+    let mut cursor = crate::cursor_tracker::CursorTracker::new(80, 10);
+    cursor.feed(b"\x1b[31m\x1b[0\x00mfirst");
+    assert_eq!(cursor.shell_style().next(), None);
+    cursor.feed(b"\x1b[3\x002msecond");
+    assert_eq!(cursor.shell_style().collect::<Vec<_>>(), [b"\x1b[32m"]);
+}

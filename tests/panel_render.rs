@@ -126,3 +126,20 @@ fn conditional_wide_draft_fits_with_cursor_inside() {
         );
     }
 }
+
+#[test]
+fn conditional_draft_scrolls_by_whole_emoji_after_resize() {
+    let queue = Queue::new();
+    let mut view = running(&queue);
+    view.input_buffer = "abcdef👩‍💻";
+    view.input_cursor = view.input_buffer.len();
+    view.conditional = true;
+    for (cols, text) in [(24, "abcdef👩‍💻"), (23, "…cdef👩‍💻")] {
+        let output = render(&view, cols);
+        assert!(output.contains(text), "{output:?}");
+        assert!(
+            output.ends_with(&format!("\x1b[40;{cols}H\x1b[?25h")),
+            "{output:?}"
+        );
+    }
+}

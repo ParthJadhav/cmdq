@@ -167,6 +167,7 @@ impl CursorTracker {
                 0x1b => self.state = State::Esc,
                 _ => self.state = State::Ground,
             },
+            State::Csi if matches!(b, 0x00 | 0x7f) => {} // NUL and DEL are ignored.
             State::Csi => {
                 if (0x40..=0x7e).contains(&b) {
                     if self.csi.len() <= MAX_CSI_BYTES {

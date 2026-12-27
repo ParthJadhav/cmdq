@@ -540,9 +540,8 @@ fn restore_terminal_display(out: &mut impl Write, state: TerminalRestoreState) -
         PanelLayout::Reserved { height } => height,
         PanelLayout::Hidden => 0,
     };
-    if height > 0 {
-        out.write_all(b"\x1b[0m")?;
-    }
+    // Hiding the panel can restore a still-running child's colors.
+    out.write_all(b"\x1b[0m")?;
     panel::release(out, height, rows)
 }
 

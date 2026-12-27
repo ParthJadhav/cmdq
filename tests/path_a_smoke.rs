@@ -1623,3 +1623,33 @@ fn help_releases_clean_rows_when_mouse_capture_starts() {
         "Help rows erased with the child's red background"
     );
 }
+
+#[test]
+fn confirmed_quit_resets_background_after_hiding_panel() {
+    let h = Harness::spawn_configured("quitcolor", 30, 100, Some(150));
+    let mut writer = h.writer();
+    let mut output = Vec::new();
+    h.run_after_reserve(
+        &mut writer,
+        &mut output,
+        r"printf '\033[41mactive'; sleep 10",
+    );
+    let timeout = Duration::from_secs(5);
+    assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"\x1b[41mactive")));
+    writer.write_all(b"\x04").unwrap();
+    writer.flush().unwrap();
+    assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"Quit (press again)")));
+    let start = output.len();
+    writer.write_all(b"\x04").unwrap();
+    writer.flush().unwrap();
+    assert!(h.wait_for(&mut output, timeout, |s| contains(
+        &s[start..],
+        b"\x1b[?2004l"
+    )));
+    h.shutdown();
+    let tail = String::from_utf8_lossy(&output[start..]);
+    assert!(
+        tail.rsplit("\x1b[41m").next().unwrap().contains("\x1b[0m"),
+        "{tail:?}"
+    );
+}
