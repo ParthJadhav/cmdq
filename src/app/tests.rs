@@ -3288,8 +3288,28 @@ fn running_an_idle_draft_captures_immediate_followup_typing() {
 #[test]
 fn terminal_reset_anchors_following_output_at_home() {
     let mut cursor = crate::cursor_tracker::CursorTracker::new(80, 10);
-    cursor.feed(b"\x1b[H\x1bcfirst");
+    cursor.feed(b"\x1b[4;7H\x1bcfirst");
     assert_eq!(cursor.position(), (5, 0));
+}
+
+#[test]
+fn unknown_sgr_codes_allow_following_resets_and_colors() {
+    let mut cursor = crate::cursor_tracker::CursorTracker::new(80, 10);
+    cursor.feed(b"\x1b[31m\x1b[999;0mfirst");
+    assert_eq!(cursor.shell_style().next(), None);
+    cursor.feed(b"\x1b[999;32msecond");
+    assert_eq!(cursor.shell_style().collect::<Vec<_>>(), [b"\x1b[32m"]);
+}
+
+#[test]
+fn private_cursor_restore_recovers_position_and_rendition() {
+    let mut cursor = crate::cursor_tracker::CursorTracker::new(80, 10);
+    cursor.feed(b"\x1b[3;4H\x1b[?1048h\x1b[31m\x1b[H");
+    cursor.feed(b"\x1b[?1048lfirst");
+    assert_eq!(cursor.shell_style().next(), None);
+    assert_eq!(cursor.position(), (8, 2));
+    cursor.feed(b"\x1b[32m\x1b[?1048h\x1b[0m\x1b[?1048l");
+    assert_eq!(cursor.shell_style().collect::<Vec<_>>(), [b"\x1b[32m"]);
 }
 
 #[test]

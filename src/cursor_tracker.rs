@@ -155,16 +155,11 @@ impl CursorTracker {
                     };
                 }
                 b'7' => {
-                    self.saved = Some(self.position());
-                    self.saved_sgr.clone_from(&self.sgr);
+                    self.save_cursor();
                     self.state = State::Ground;
                 }
                 b'8' => {
-                    self.sgr.clone_from(&self.saved_sgr);
-                    if let Some((col, row)) = self.saved {
-                        self.col = col.min(self.cols.saturating_sub(1));
-                        self.row = row.min(self.rows.saturating_sub(1));
-                    }
+                    self.restore_cursor();
                     self.state = State::Ground;
                 }
                 0x1b => self.state = State::Esc,
@@ -271,6 +266,18 @@ impl CursorTracker {
         self.sgr.iter().map(|(_, sequence)| sequence.as_bytes())
     }
 
+    fn save_cursor(&mut self) {
+        self.saved = Some(self.position());
+        self.saved_sgr.clone_from(&self.sgr);
+    }
+
+    fn restore_cursor(&mut self) {
+        self.sgr.clone_from(&self.saved_sgr);
+        if let Some((col, row)) = self.saved {
+            self.set_position(col, row);
+        }
+    }
+
     // Keep only the latest setting per attribute so long-running commands
     // can change colors indefinitely without growing a replay log.
     fn record_style(&mut self) {
@@ -285,7 +292,7 @@ impl CursorTracker {
         while let Some(param) = params.next() {
             let code = param.split(':').next().unwrap();
             let Ok(code) = (if code.is_empty() { "0" } else { code }).parse::<u8>() else {
-                return;
+                continue;
             };
             let key = match code {
                 0 => {
@@ -340,6 +347,13 @@ impl CursorTracker {
         }
         let params = parse_params(&self.csi);
         match final_byte {
+            b'h' | b'l' if self.csi.starts_with(b"?") && params.contains(&Some(1048)) => {
+                if final_byte == b'h' {
+                    self.save_cursor();
+                } else {
+                    self.restore_cursor();
+                }
+            }
             b'A' => self.row = self.row.saturating_sub(param_or(&params, 0, 1)),
             b'B' => {
                 self.row = self

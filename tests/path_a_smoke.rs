@@ -1501,6 +1501,11 @@ fn panel_repaint_preserves_shell_color_between_writes() {
 fn panel_repaint_respects_cursor_style_restore() {
     check_repaint_color(r"\0337\033[31m\0338", b"\x1b8first", false);
     check_repaint_color(r"\033[31m\0337\033[0m\0338", b"\x1b8first", true);
+    check_repaint_color(
+        r"\033[?1048h\033[31m\033[?1048l",
+        b"\x1b[?1048lfirst",
+        false,
+    );
 }
 
 #[test]
@@ -1542,6 +1547,7 @@ fn check_repaint_color(prefix: &str, first: &[u8], red: bool) {
 
 #[test]
 fn panel_repaint_respects_terminal_reset() {
+    check_repaint_color(r"\033[31m\033[999;0m", b"\x1b[999;0mfirst", false);
     check_repaint_color(r"\033[31m\033[!p", b"\x1b[!pfirst", false);
     check_repaint_color(r"\033[31m\033c", b"\x1bcfirst", false);
 }
