@@ -3320,3 +3320,23 @@ fn padded_color_selectors_preserve_trailing_style_reset() {
         assert_eq!(cursor.shell_style().next(), None, "{color}");
     }
 }
+
+#[test]
+fn long_sgr_keeps_trailing_resets_and_colors() {
+    let mut cursor = crate::cursor_tracker::CursorTracker::new(80, 10);
+    cursor.feed(format!("\x1b[{}31", "0".repeat(62)).as_bytes());
+    cursor.feed(b";0mfirst");
+    assert_eq!(cursor.shell_style().next(), None);
+    cursor.feed(format!("\x1b[{}32m", "31;".repeat(24)).as_bytes());
+    assert_eq!(cursor.shell_style().collect::<Vec<_>>(), [b"\x1b[32m"]);
+}
+
+#[test]
+fn csi_restore_recovers_position_and_rendition() {
+    let mut cursor = crate::cursor_tracker::CursorTracker::new(80, 10);
+    cursor.feed(b"\x1b[3;4H\x1b[s\x1b[31m\x1b[H\x1b[ufirst");
+    assert_eq!(cursor.shell_style().next(), None);
+    assert_eq!(cursor.position(), (8, 2));
+    cursor.feed(b"\x1b[32m\x1b[s\x1b[0m\x1b[u");
+    assert_eq!(cursor.shell_style().collect::<Vec<_>>(), [b"\x1b[32m"]);
+}

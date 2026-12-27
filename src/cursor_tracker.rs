@@ -6,6 +6,8 @@
 
 use unicode_width::UnicodeWidthChar;
 
+const MAX_CSI_BYTES: usize = 4096;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     Ground,
@@ -167,10 +169,16 @@ impl CursorTracker {
             },
             State::Csi => {
                 if (0x40..=0x7e).contains(&b) {
-                    self.finish_csi(b);
+                    if self.csi.len() <= MAX_CSI_BYTES {
+                        self.finish_csi(b);
+                    } else if b == b'm' {
+                        // An omitted suffix may reset any previously active style.
+                        self.sgr.clear();
+                    }
                     self.csi.clear();
                     self.state = State::Ground;
-                } else if self.csi.len() < 64 {
+                } else if self.csi.len() <= MAX_CSI_BYTES {
+                    // One extra byte marks overflow. Never replay a partial CSI.
                     self.csi.push(b);
                 }
             }
@@ -374,13 +382,8 @@ impl CursorTracker {
                 self.col = param_or(&params, 1, 1).min(self.cols) - 1;
             }
             b'd' => self.row = param_or(&params, 0, 1).min(self.rows) - 1,
-            b's' => self.saved = Some(self.position()),
-            b'u' => {
-                if let Some((col, row)) = self.saved {
-                    self.col = col.min(self.cols.saturating_sub(1));
-                    self.row = row.min(self.rows.saturating_sub(1));
-                }
-            }
+            b's' if self.csi.is_empty() => self.save_cursor(),
+            b'u' if self.csi.is_empty() => self.restore_cursor(),
             _ => {}
         }
     }

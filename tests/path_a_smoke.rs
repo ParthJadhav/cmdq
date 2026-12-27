@@ -1547,6 +1547,7 @@ fn check_repaint_color(prefix: &str, first: &[u8], red: bool) {
 
 #[test]
 fn panel_repaint_respects_terminal_reset() {
+    check_repaint_color(r"\033[32m\033[999;0;31m", b"\x1b[999;0;31mfirst", true);
     check_repaint_color(r"\033[31m\033[999;0m", b"\x1b[999;0mfirst", false);
     check_repaint_color(r"\033[31m\033[!p", b"\x1b[!pfirst", false);
     check_repaint_color(r"\033[31m\033c", b"\x1bcfirst", false);
