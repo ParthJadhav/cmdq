@@ -148,8 +148,11 @@ impl CursorTracker {
                     self.state = State::String;
                 }
                 b'c' => {
-                    // RIS
-                    *self = Self::new(self.cols, self.rows);
+                    // RIS homes the cursor, unlike startup on the last shell row.
+                    *self = Self {
+                        row: 0,
+                        ..Self::new(self.cols, self.rows)
+                    };
                 }
                 b'7' => {
                     self.saved = Some(self.position());
@@ -298,12 +301,17 @@ impl CursorTracker {
             // Semicolon RGB and palette components belong to the color,
             // including zero values that would otherwise reset all styles.
             if matches!(code, 38 | 48 | 58) && !param.contains(':') {
-                let Some(mode @ ("2" | "5")) = params.next() else {
+                let Some(mode) = params.next() else {
                     return;
+                };
+                let components = match mode.parse::<u8>() {
+                    Ok(2) => 3,
+                    Ok(5) => 1,
+                    _ => return,
                 };
                 sequence.push(';');
                 sequence.push_str(mode);
-                for _ in 0..if mode == "2" { 3 } else { 1 } {
+                for _ in 0..components {
                     let Some(component) = params.next() else {
                         return;
                     };

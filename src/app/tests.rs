@@ -3284,3 +3284,19 @@ fn running_an_idle_draft_captures_immediate_followup_typing() {
     assert_eq!(&*buf.lock().unwrap(), b"sleep 2\n");
     assert_eq!(s.editor.buffer, "e");
 }
+
+#[test]
+fn terminal_reset_anchors_following_output_at_home() {
+    let mut cursor = crate::cursor_tracker::CursorTracker::new(80, 10);
+    cursor.feed(b"\x1b[H\x1bcfirst");
+    assert_eq!(cursor.position(), (5, 0));
+}
+
+#[test]
+fn padded_color_selectors_preserve_trailing_style_reset() {
+    for color in ["38;05;196", "48;02;255;0;0", "58;005;42"] {
+        let mut cursor = crate::cursor_tracker::CursorTracker::new(80, 10);
+        cursor.feed(format!("\x1b[31m\x1b[{color};0mfirst").as_bytes());
+        assert_eq!(cursor.shell_style().next(), None, "{color}");
+    }
+}
