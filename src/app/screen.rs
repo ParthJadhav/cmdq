@@ -337,10 +337,7 @@ impl Screen {
             panel::restore_full_screen(&mut self.out, new_rows)?;
             self.begin_panel_output()?;
             clear_reappeared_panel_rows(&mut self.out, reflow_rows, old_rows, new_rows)?;
-            let (col, row) = self.cursor.position();
-            self.cursor.set_size(new_cols, new_rows);
-            self.cursor
-                .set_position(col, row.saturating_add(new_rows - old_rows));
+            self.cursor.grow(new_cols, new_rows, new_rows - old_rows);
             self.restore_shell_style()?;
         }
         Ok(())

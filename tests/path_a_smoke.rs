@@ -49,6 +49,7 @@ impl Harness {
         Self::spawn_terminal(suffix, rows, cols, delay_ms, "")
     }
 
+    /// `version` is the terminal's `XTERM_VERSION`, or `tmux` to run inside tmux.
     fn spawn_terminal(
         suffix: &str,
         rows: u16,
@@ -86,9 +87,10 @@ impl Harness {
         cmd.env("BASH_SILENCE_DEPRECATION_WARNING", "1");
         cmd.env_remove("TMUX");
         cmd.env_remove("ALACRITTY_WINDOW_ID");
-        if version.is_empty() {
-            cmd.env_remove("XTERM_VERSION");
-        } else {
+        cmd.env_remove("XTERM_VERSION");
+        if version == "tmux" {
+            cmd.env("TMUX", "/nonexistent/tmux,1,0");
+        } else if !version.is_empty() {
             cmd.env("XTERM_VERSION", version);
         }
         cmd.env("HOME", tmp);
@@ -1992,6 +1994,66 @@ fn panel_repaint_saves_in_private_mode_order() {
             &format!(r"\033[31m\0337\033[0m\033[?{modes}h\033[?47l\0338"),
             b"\x1b8first",
             red,
+        );
+    }
+}
+
+/// Growing after an extreme shrink pulls scrollback in above the shell. Its
+/// cursor moves down with it, also while a full-screen program hides it.
+#[test]
+fn growing_under_a_full_screen_program_moves_the_shell_cursor() {
+    for (version, mode) in [("", 1049), ("tmux", 1049), ("", 47)] {
+        let h = Harness::spawn_terminal("altgrow", 30, 100, Some(150), version);
+        let mut writer = h.writer();
+        let mut output = Vec::new();
+        h.run_after_reserve(
+            &mut writer,
+            &mut output,
+            &format!(
+                r#"wait_for() {{ while [ ! -f "$HOME/$1" ]; do sleep 0.02; done; }}
+                printf '\033[Hfirst'; wait_for enter
+                printf '\033[?{mode}h\033[3;3Hfull'; wait_for leave
+                printf '\033[?{mode}lsecond'; wait_for finish"#
+            ),
+        );
+        let timeout = Duration::from_secs(5);
+        let resize = |rows, cols| {
+            h.master
+                .resize(PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .unwrap();
+        };
+        let signal = |name| std::fs::write(h.home.path().join(name), b"").unwrap();
+        assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"\x1b[Hfirst")));
+
+        let start = output.len();
+        resize(6, 40);
+        assert!(h.wait_for(&mut output, timeout, |s| contains(
+            &s[start..],
+            b"\x1b[1;6r"
+        )));
+        signal("enter");
+        assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"full")));
+
+        let start = output.len();
+        resize(30, 100);
+        assert!(h.wait_for(&mut output, timeout, |s| contains(
+            &s[start..],
+            b"\x1b[1;30r"
+        )));
+        signal("leave");
+        assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"second")));
+        h.shutdown();
+
+        let end = find_bytes(&output, b"second").unwrap();
+        let resumed = String::from_utf8_lossy(&output[start..end]);
+        assert!(
+            resumed.ends_with("\x1b[25;6H"),
+            "{version} {mode}: {resumed:?}"
         );
     }
 }

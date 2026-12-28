@@ -175,6 +175,21 @@ impl CursorTracker {
         )
     }
 
+    /// The terminal grew and pulled `added` rows of scrollback in above the
+    /// shell. The alternate screen has none, so while it is active only the
+    /// suspended shell cursor and the one a 1049 exit restores move.
+    pub fn grow(&mut self, cols: u16, rows: u16, added: u16) {
+        let (col, row) = self.position();
+        self.set_size(cols, rows);
+        if self.normal_position.is_none() {
+            return self.set_position(col, row.saturating_add(added));
+        }
+        let suspended = [&mut self.normal_position, &mut self.other_saved.position];
+        for (_, row) in suspended.into_iter().flatten() {
+            *row = row.saturating_add(added).min(self.rows - 1);
+        }
+    }
+
     fn swap_saved(&mut self) {
         std::mem::swap(&mut self.saved, &mut self.other_saved);
     }
