@@ -314,6 +314,18 @@ impl CursorTracker {
                     self.sgr.clear();
                     continue;
                 }
+                // Selective saves copy individual attributes. Remove cancelled
+                // settings now so a pop cannot replay an enable without its reset.
+                22..=25 | 27..=29 => {
+                    self.sgr.retain(|&(key, _)| match code {
+                        22 => !matches!(key, 1 | 2),
+                        23 => !matches!(key, 3 | 20),
+                        24 => !matches!(key, 4 | 21),
+                        25 => !matches!(key, 5 | 6),
+                        _ => key != code - 20,
+                    });
+                    continue;
+                }
                 30..=39 | 90..=97 => 38,
                 40..=49 | 100..=107 => 48,
                 59 => 58,

@@ -3394,3 +3394,24 @@ fn nested_rendition_pops_restore_only_selected_colors() {
         [b"\x1b[45m", b"\x1b[31m"]
     );
 }
+
+#[test]
+fn selective_pop_keeps_cancelled_attributes_off() {
+    for (attribute, reset) in [
+        (1, 22),
+        (2, 22),
+        (3, 23),
+        (4, 24),
+        (5, 25),
+        (7, 27),
+        (8, 28),
+        (9, 29),
+        (21, 24),
+    ] {
+        let mut cursor = crate::cursor_tracker::CursorTracker::new(80, 10);
+        cursor.feed(
+            format!("\x1b[{attribute};{reset}m\x1b[{attribute}#{{\x1b[0m\x1b[#}}first").as_bytes(),
+        );
+        assert_eq!(cursor.shell_style().next(), None, "attribute {attribute}");
+    }
+}

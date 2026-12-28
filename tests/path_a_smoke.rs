@@ -1727,3 +1727,8 @@ fn panel_repaint_1049_replaces_normal_cursor_save() {
         false,
     );
 }
+
+#[test]
+fn panel_repaint_handles_embedded_control_in_1049() {
+    check_repaint_color(r"\033[?10\00049h\033[31m\033[?1049l", b"first", false);
+}

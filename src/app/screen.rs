@@ -231,9 +231,10 @@ impl Screen {
     pub(super) fn enter_alt_screen(&mut self, sequence: &[u8]) {
         // Only 1049 saves and restores rendition. Modes 47 and 1047
         // switch buffers but leave color changes in effect on return.
+        // Embedded controls leave the parameter intact, as in mode_detect.
         self.alt_saves_style = sequence
-            .split(|b| !b.is_ascii_digit())
-            .any(|param| param == b"1049");
+            .split(|b| matches!(b, b'?' | b';' | b'h'))
+            .any(|param| param.iter().filter(|b| !b.is_ascii_control()).eq(b"1049"));
         if self.alt_saves_style {
             // 1049 overwrites the normal buffer's ESC 7 slot before switching.
             self.cursor.save_cursor();
