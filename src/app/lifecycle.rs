@@ -89,6 +89,12 @@ pub(super) fn handle_osc_event(
     } else {
         event
     };
+    if event == osc133::Event::PromptStart && !std::mem::take(&mut state.prompt_follows_command_end)
+    {
+        // The shell read a line but ran nothing, as for a syntax error, so
+        // the queue no longer directly follows a command with a known result.
+        state.queue_predecessor_exit = None;
+    }
     match event {
         osc133::Event::PromptStart | osc133::Event::PromptEnd => {
             state.shell_state = ShellState::AtPrompt;
@@ -109,6 +115,8 @@ pub(super) fn handle_osc_event(
             mark_command_started(state);
         }
         osc133::Event::CommandEnd { exit_code } => {
+            // Bash's deferred end is handled after its prompt has started.
+            state.prompt_follows_command_end = !bash_prompt_ready;
             let prompt_bracketed_paste = state.child.bracketed_paste;
             let child = command_ended(state, exit_code);
             if bash_prompt_ready {
@@ -189,8 +197,7 @@ pub(super) fn refresh_auto_passthrough_for_child_modes(
 
 pub(super) fn mark_command_started(state: &mut AppState) {
     state.shell_state = ShellState::Running;
-    // A rejected line can return to the prompt without a command-end marker.
-    state.last_exit_code = None;
+    state.queue_predecessor_exit = None;
     let now = Instant::now();
     state.command_started_at = Some(now);
     state.command_tty_check_after = Some(now + TTY_CHECK_SETTLE_DELAY);
@@ -228,11 +235,10 @@ pub(super) fn handle_command_end(
         .last_sigint_at
         .is_some_and(|t| t.elapsed() <= SIGINT_AUTO_PAUSE_WINDOW);
     state.last_sigint_at = None;
-    if state.queue.is_empty() && !state.draft_pending() {
-        // Nothing was waiting for this command, so a queue built or restored
-        // later must not treat it as its predecessor.
-        state.last_exit_code = None;
-    }
+    // If nothing was waiting for this command, a queue built or restored
+    // later must not treat it as its predecessor.
+    let was_awaited = !state.queue.is_empty() || state.draft_pending();
+    state.queue_predecessor_exit = exit_code.filter(|_| was_awaited);
 
     if (recent_sigint || exit_code == Some(SIGINT_EXIT_CODE)) && !state.queue.is_empty() {
         state.queue.paused = true;

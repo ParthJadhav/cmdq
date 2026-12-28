@@ -336,25 +336,27 @@ fn simultaneous_sessions(shell: &str) {
 
 #[test]
 fn resume_runs_conditional_after_success_while_paused() {
-    let Some(mut s) = Session::new("bash") else {
-        return;
-    };
-    let queue = s.queue_path();
-    s.command("until test -f finish; do sleep 0.02; done");
-    s.expect(b"\x1b]133;C;cmdq=1");
-    s.send(b"printf first >> result\x1bs\r");
-    s.send(b"printf second >> result\r\x18");
-    s.expect_queue(&queue, |q| {
-        q.paused && q.len() == 2 && q.items()[0].conditional
-    });
+    for shell in ["bash", "zsh", "fish"] {
+        let Some(mut s) = Session::new(shell) else {
+            continue;
+        };
+        let queue = s.queue_path();
+        s.command("sh -c 'until test -f finish; do sleep 0.02; done'");
+        s.expect(b"\x1b]133;C;cmdq=1");
+        s.send(b"printf first >> result\x1bs\r");
+        s.send(b"printf second >> result\r\x18");
+        s.expect_queue(&queue, |q| {
+            q.paused && q.len() == 2 && q.items()[0].conditional
+        });
 
-    std::fs::write(s.file("finish"), b"").unwrap();
-    s.expect_prompt_after(b"\x1b]133;D;0;cmdq=1");
-    assert!(!s.file("result").exists());
+        std::fs::write(s.file("finish"), b"").unwrap();
+        s.expect_prompt_after(b"\x1b]133;D;0;cmdq=1");
+        assert!(!s.file("result").exists());
 
-    s.send(b"\x18");
-    s.expect_queue(&queue, |q| !q.paused && q.is_empty());
-    s.expect_file("result", "firstsecond");
+        s.send(b"\x18");
+        s.expect_queue(&queue, |q| !q.paused && q.is_empty());
+        s.expect_file("result", "firstsecond");
+    }
 }
 
 fn queue_lifecycle(shell: &str) {

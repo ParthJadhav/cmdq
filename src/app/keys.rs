@@ -282,7 +282,7 @@ pub(super) fn handle_key(
             shell.send(&bytes);
         }
         if key.code == KeyCode::Enter || has_line_break(&bytes) {
-            forget_exit_code_at_prompt(state);
+            forget_queue_predecessor_at_prompt(state);
         }
         if (was_child_input || was_any_key_prompt)
             && (matches!(key.code, KeyCode::Enter)
@@ -342,7 +342,7 @@ pub(super) fn handle_key(
                 if state.force_queue && matches!(state.shell_state, ShellState::AtPrompt) {
                     // A new queue does not follow the last command, even if
                     // an earlier queue that was cleared did.
-                    state.last_exit_code = None;
+                    state.queue_predecessor_exit = None;
                 }
             }
             state.queue.push_with_origin(&command, conditional, origin);
@@ -496,7 +496,7 @@ pub(super) fn handle_paste(text: String, state: &mut AppState, shell: &mut Shell
         } else {
             shell.send(text.as_bytes());
             if has_line_break(text.as_bytes()) {
-                forget_exit_code_at_prompt(state);
+                forget_queue_predecessor_at_prompt(state);
             }
         }
         if state.child_input_active && (text.contains('\n') || text.contains('\r')) {
@@ -522,12 +522,13 @@ fn has_line_break(bytes: &[u8]) -> bool {
     bytes.iter().any(|b| matches!(b, b'\r' | b'\n'))
 }
 
-/// A line submitted at the prompt becomes the queue's predecessor. The shell
-/// reports nothing for a line it rejects, so its status stays unknown until a
-/// command-end marker arrives.
-fn forget_exit_code_at_prompt(state: &mut AppState) {
+/// A line submitted at the prompt becomes the queue's predecessor, with an
+/// unknown status until a command-end marker arrives. Other keys can submit a
+/// line too; the next prompt marker covers those, but a slow prompt must not
+/// leave the old status usable after Enter.
+fn forget_queue_predecessor_at_prompt(state: &mut AppState) {
     if state.shell_state == ShellState::AtPrompt {
-        state.last_exit_code = None;
+        state.queue_predecessor_exit = None;
     }
 }
 
