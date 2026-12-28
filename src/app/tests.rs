@@ -3522,3 +3522,75 @@ fn tmux_shares_one_saved_cursor_between_buffers() {
     assert_eq!(cursor.position(), (2, 6));
     assert_eq!(cursor.shell_style().collect::<Vec<_>>(), [b"\x1b[31m"]);
 }
+
+#[test]
+fn repeated_1049_exit_leaves_the_shell_cursor_alone() {
+    let red = b"\x1b[31m\x1b[5;1H\x1b[?1049h\x1b[?1049l\x1b[0mfirst\r\nlast\r\n\x1b[?1049l";
+    // xterm and tmux restore even outside the alternate screen. Others ignore
+    // it, so a terminal we cannot identify must not move or gain a color.
+    for (version, term, in_tmux, row, restored) in [
+        ("", "xterm-256color", false, 6, false),
+        ("", "alacritty", false, 6, false),
+        ("", "screen", false, 6, false),
+        ("XTerm(390)", "xterm-256color", false, 4, true),
+        ("", "tmux-256color", false, 4, true),
+        ("", "screen", true, 4, true),
+    ] {
+        let mut cursor = crate::cursor_tracker::CursorTracker::new(100, 30)
+            .with_xterm_version(version)
+            .with_multiplexer(term, in_tmux);
+        cursor.feed(red);
+        assert_eq!(cursor.position(), (0, row), "{version} {term}");
+        assert_eq!(cursor.shell_style().next().is_some(), restored, "{term}");
+    }
+}
+
+#[test]
+fn private_cursor_save_is_ignored_where_alacritty_ignores_it() {
+    let sequence = b"\x1b[5;1H\x1b[31m\x1b[?1048h\x1b[0m\x1b[10;1H\x1b[?1048lfirst";
+    for (term, row) in [("xterm-256color", 4), ("alacritty", 9)] {
+        let mut cursor = terminal_cursor().with_multiplexer(term, false);
+        cursor.feed(sequence);
+        assert_eq!(cursor.position(), (5, row), "{term}");
+        assert_eq!(cursor.shell_style().next(), None, "{term}");
+    }
+}
+
+#[test]
+fn origin_mode_homes_and_offsets_the_cursor() {
+    for (sequence, position) in [
+        ("\x1b[?6h\x1b[?6l", (0, 0)),
+        ("\x1b[3;6r\x1b[?6h", (0, 2)),
+        ("\x1b[3;6r\x1b[?6h\x1b[2;4H", (3, 3)),
+        ("\x1b[3;6r\x1b[?6h\x1b[20d", (0, 5)),
+        ("\x1b[3;6r\x1b[?6h\x1b[4;7r", (0, 3)),
+        ("\x1b[3;6r\x1b[?6h\x1b7\x1b[?6l\x1b8\x1b[2H", (0, 3)),
+        ("\x1b[3;6r\x1b[?6h\x1b[!p\x1b[2H", (0, 1)),
+        ("\x1b[3;6r\x1b[?6h\x1b[?6l\x1b[2H", (0, 1)),
+    ] {
+        let mut cursor = terminal_cursor();
+        cursor.feed(format!("\x1b[5;4H{sequence}").as_bytes());
+        assert_eq!(cursor.position(), position, "{sequence:?}");
+    }
+}
+
+#[test]
+fn tabs_repeats_and_alignment_move_the_cursor() {
+    for (movement, position) in [
+        ("\x1b[I", (8, 4)),
+        ("\x1b[2I", (16, 4)),
+        ("\x1b[99I", (99, 4)),
+        ("\x1b[3a", (6, 4)),
+        ("\x1b[3e", (3, 7)),
+        ("x\x1b[3b", (7, 4)),
+        ("漢\x1b[3b", (11, 4)),
+        ("x\x1b[100b", (4, 5)),
+        ("\x1b#8", (0, 0)),
+        ("\x1b#6", (3, 4)),
+        ("\x1b(8", (3, 4)),
+    ] {
+        let mut cursor = terminal_cursor();
+        cursor.feed(format!("\x1b[5;4H{movement}").as_bytes());
+        assert_eq!(cursor.position(), position, "{movement:?}");
+    }
+}

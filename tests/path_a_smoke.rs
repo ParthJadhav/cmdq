@@ -76,6 +76,7 @@ impl Harness {
         cmd.arg("/bin/bash");
         cmd.env("TERM", "xterm-256color");
         cmd.env_remove("TMUX");
+        cmd.env_remove("ALACRITTY_WINDOW_ID");
         if version.is_empty() {
             cmd.env_remove("XTERM_VERSION");
         } else {
@@ -1569,6 +1570,24 @@ fn panel_repaint_tracks_line_moves_during_mouse_capture() {
         );
         assert!(repaint.ends_with(position), "{movement}: {repaint:?}");
     }
+}
+
+#[test]
+fn panel_repaint_homes_after_origin_mode_during_mouse_capture() {
+    let repaint = repaint_before_second_write(
+        r"\033[H\033[?1000h\033[5;4H\033[?6h\033[?6l\033[?1000l",
+        b"first",
+    );
+    assert!(repaint.ends_with("\x1b[1;6H"), "{repaint:?}");
+}
+
+#[test]
+fn panel_repaint_keeps_cursor_after_repeated_alternate_screen_exit() {
+    let repaint = repaint_before_second_write(
+        r"\033[H\033[?1049h\033[?1049lpanic\nlast\n\033[?1049l",
+        b"first",
+    );
+    assert!(repaint.ends_with("\x1b[3;6H"), "{repaint:?}");
 }
 
 #[test]

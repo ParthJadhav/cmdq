@@ -18,17 +18,30 @@ struct SavedRendition {
 #[derive(Debug, Clone, Default)]
 struct SavedCursor {
     position: Option<(u16, u16)>,
+    origin: bool,
     /// What ESC 8 restores.
     sgr: Rendition,
     /// What CSI u restores where it carries the rendition.
     csi_sgr: Rendition,
 }
 
+/// The terminal around cmdq, as far as the environment tells. They disagree
+/// about what saving and restoring the cursor does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Terminal {
+    Unknown,
+    Alacritty,
+    Screen,
+    Tmux,
+    Xterm,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     Ground,
     Esc,
-    EscIntermediate,
+    /// Holds the intermediate byte seen last.
+    EscIntermediate(u8),
     Csi,
     Osc,
     String,
@@ -43,16 +56,17 @@ pub struct CursorTracker {
     rows: u16,
     /// First and last row of the scrolling region.
     margins: (u16, u16),
+    /// Whether rows count from the top margin (DECOM).
+    origin: bool,
+    /// Cells of the last printed character, which CSI b repeats.
+    last_width: usize,
     saved: SavedCursor,
     other_saved: SavedCursor,
     state: State,
     csi: Vec<u8>,
     sgr: Rendition,
     normal_position: Option<(u16, u16)>,
-    csi_saves_rendition: bool,
-    /// tmux and screen keep one ESC 7 slot for both buffers and store the
-    /// 1049 cursor separately, here in `other_saved`.
-    multiplexer: bool,
+    terminal: Terminal,
     sgr_stack: Option<Vec<SavedRendition>>,
     utf8: [u8; 4],
     utf8_len: usize,
@@ -67,14 +81,15 @@ impl CursorTracker {
             cols: cols.max(1),
             rows: rows.max(1),
             margins: (0, rows.max(1) - 1),
+            origin: false,
+            last_width: 0,
             saved: SavedCursor::default(),
             other_saved: SavedCursor::default(),
             state: State::Ground,
             csi: Vec::new(),
             sgr: Vec::new(),
             normal_position: None,
-            csi_saves_rendition: true,
-            multiplexer: false,
+            terminal: Terminal::Xterm,
             sgr_stack: None,
             utf8: [0; 4],
             utf8_len: 0,
@@ -89,8 +104,11 @@ impl CursorTracker {
             .strip_prefix("XTerm(")
             .and_then(|v| v.strip_suffix(')'))
             .and_then(|v| v.parse::<u16>().ok());
-        // Only identified xterm sessions can rely on CSI s/u being DEC aliases.
-        self.csi_saves_rendition = release.is_some();
+        self.terminal = if release.is_some() {
+            Terminal::Xterm
+        } else {
+            Terminal::Unknown
+        };
         if release.is_some_and(|v| v >= 390) {
             self.sgr_stack = Some(Vec::new());
         }
@@ -98,14 +116,25 @@ impl CursorTracker {
     }
 
     // TMUX does not cross SSH, and a custom default-terminal hides tmux from
-    // TERM, so either one identifies a multiplexer.
+    // TERM, so either one identifies a multiplexer. TERM also names Alacritty.
     pub fn with_multiplexer(mut self, term: &str, in_tmux: bool) -> Self {
-        if in_tmux || term.starts_with("tmux") || term.starts_with("screen") {
-            self.multiplexer = true;
-            self.csi_saves_rendition = true;
-            self.sgr_stack = None;
-        }
+        self.terminal = if in_tmux || term.starts_with("tmux") {
+            Terminal::Tmux
+        } else if term.starts_with("screen") {
+            Terminal::Screen
+        } else if term.starts_with("alacritty") {
+            Terminal::Alacritty
+        } else {
+            return self;
+        };
+        self.sgr_stack = None;
         self
+    }
+
+    /// tmux and screen keep one ESC 7 slot for both buffers and store the
+    /// 1049 cursor separately, here in `other_saved`.
+    fn multiplexer(&self) -> bool {
+        matches!(self.terminal, Terminal::Tmux | Terminal::Screen)
     }
 
     pub fn set_size(&mut self, cols: u16, rows: u16) {
@@ -144,7 +173,7 @@ impl CursorTracker {
         if self.normal_position.is_some() == alternate {
             return;
         }
-        if !self.multiplexer {
+        if !self.multiplexer() {
             self.swap_saved();
         }
         // Only a buffer switch suspends the shell cursor. Mouse capture
@@ -178,6 +207,7 @@ impl CursorTracker {
 
     /// Equivalent to `n` consecutive `printable_width(1)` calls.
     fn printable_run(&mut self, n: usize) {
+        self.last_width = 1;
         let cols = self.cols.max(1) as usize;
         let col = (self.col as usize).min(cols);
         if col + n <= cols {
@@ -204,17 +234,14 @@ impl CursorTracker {
             _ if matches!(b, 0x18 | 0x1a) => self.state = State::Ground,
             _ if b == 0x1b => self.state = State::Esc,
             // Other controls execute without interrupting ESC or CSI.
-            State::Ground | State::Esc | State::EscIntermediate | State::Csi
+            State::Ground | State::Esc | State::EscIntermediate(_) | State::Csi
                 if b < 0x20 || b == 0x7f =>
             {
                 match b {
                     b'\r' => self.col = 0,
                     b'\n'..=0x0c => self.linefeed(),
                     0x08 => self.col = self.col.saturating_sub(1),
-                    b'\t' => {
-                        let next = ((self.col / 8) + 1).saturating_mul(8);
-                        self.col = next.min(self.cols.saturating_sub(1));
-                    }
+                    b'\t' => self.tab_forward(1),
                     _ => {}
                 }
             }
@@ -225,10 +252,17 @@ impl CursorTracker {
             },
             // ESC intermediates form a sequence with the following final byte.
             // For example, ESC ( B selects ASCII without printing the B.
-            State::Esc | State::EscIntermediate if (0x20..=0x2f).contains(&b) => {
-                self.state = State::EscIntermediate;
+            State::Esc | State::EscIntermediate(_) if (0x20..=0x2f).contains(&b) => {
+                self.state = State::EscIntermediate(b);
             }
-            State::EscIntermediate => self.state = State::Ground,
+            State::EscIntermediate(intermediate) => {
+                // DECALN fills the screen and homes, except in Alacritty.
+                if (intermediate, b) == (b'#', b'8') && self.terminal != Terminal::Alacritty {
+                    self.margins = (0, self.rows - 1);
+                    self.set_position(0, 0);
+                }
+                self.state = State::Ground;
+            }
             State::Esc => match b {
                 b'[' => {
                     self.csi.clear();
@@ -244,8 +278,7 @@ impl CursorTracker {
                     // RIS homes the cursor, unlike startup on the last shell row.
                     *self = Self {
                         row: 0,
-                        csi_saves_rendition: self.csi_saves_rendition,
-                        multiplexer: self.multiplexer,
+                        terminal: self.terminal,
                         sgr_stack: self.sgr_stack.as_ref().map(|_| Vec::new()),
                         ..Self::new(self.cols, self.rows)
                     };
@@ -295,6 +328,7 @@ impl CursorTracker {
         if width == 0 {
             return;
         }
+        self.last_width = width;
         let width = width.min(self.cols as usize) as u16;
         if self.col >= self.cols || self.col.saturating_add(width) > self.cols {
             self.linefeed();
@@ -373,6 +407,21 @@ impl CursorTracker {
         self.row = self.row.saturating_sub(rows).max(first);
     }
 
+    /// Go to a one-based row, which origin mode confines to the margins.
+    fn goto_row(&mut self, row: u16) {
+        let (first, last) = if self.origin {
+            self.margins
+        } else {
+            (0, self.rows - 1)
+        };
+        self.row = first.saturating_add(row - 1).min(last);
+    }
+
+    fn tab_forward(&mut self, stops: u16) {
+        let next = (self.col / 8).saturating_add(stops).saturating_mul(8);
+        self.col = next.min(self.cols - 1);
+    }
+
     pub fn shell_style(&self) -> impl Iterator<Item = &[u8]> {
         self.sgr.iter().map(|(_, sequence)| sequence.as_bytes())
     }
@@ -380,6 +429,7 @@ impl CursorTracker {
     fn save_cursor(&mut self) {
         self.saved = SavedCursor {
             position: Some(self.position()),
+            origin: self.origin,
             sgr: self.sgr.clone(),
             csi_sgr: self.sgr.clone(),
         };
@@ -393,7 +443,29 @@ impl CursorTracker {
     fn restore_position(&mut self) {
         if let Some((col, row)) = self.saved.position {
             self.set_position(col, row);
+            self.origin = self.saved.origin;
         }
+    }
+
+    // CSI s/u and mode 1048 are ESC 7/8 aliases in most terminals, but some
+    // only save the position. Without a terminal identity, keep just the
+    // attributes both would leave active, so a repaint never adds a wrong color.
+    fn save_cursor_alias(&mut self) {
+        if self.multiplexer() || self.terminal == Terminal::Xterm {
+            return self.save_cursor();
+        }
+        self.saved.position = Some(self.position());
+        self.saved.origin = self.origin;
+        self.saved.csi_sgr.clone_from(&self.sgr);
+        self.saved.sgr.retain(|style| self.sgr.contains(style));
+    }
+
+    fn restore_cursor_alias(&mut self) {
+        if self.multiplexer() || self.terminal == Terminal::Xterm {
+            return self.restore_cursor();
+        }
+        self.sgr.retain(|style| self.saved.csi_sgr.contains(style));
+        self.restore_position();
     }
 
     // Keep only the latest setting per attribute so long-running commands
@@ -509,6 +581,7 @@ impl CursorTracker {
         if final_byte == b'p' && self.csi == b"!" {
             // DECSTR resets rendition and margins without moving the cursor.
             self.margins = (0, self.rows - 1);
+            self.origin = false;
             self.sgr.clear();
             self.saved.sgr.clear();
             self.saved.csi_sgr.clear();
@@ -519,6 +592,7 @@ impl CursorTracker {
             return;
         }
         let params = parse_params(&self.csi);
+        let plain = self.csi.iter().all(|b| b.is_ascii_digit() || *b == b';');
         match final_byte {
             b'h' | b'l' if self.csi.starts_with(b"?") => {
                 // Apply each mode in wire order. 1048 acts on the current
@@ -526,9 +600,31 @@ impl CursorTracker {
                 let enable = final_byte == b'h';
                 for mode in params.into_iter().flatten() {
                     match mode {
+                        6 => {
+                            self.origin = enable;
+                            self.goto_row(1);
+                            self.col = 0;
+                        }
                         47 | 1047 => self.set_alt_screen(enable),
-                        1048 if self.multiplexer => {}
-                        1049 if self.multiplexer && enable => {
+                        1048 if self.multiplexer() || self.terminal == Terminal::Alacritty => {}
+                        1048 if enable => self.save_cursor_alias(),
+                        1048 => self.restore_cursor_alias(),
+                        // Without a buffer to switch, xterm and tmux still
+                        // save or restore while most others ignore 1049. When
+                        // unsure, stay put and keep only the certain colors.
+                        1049 if self.normal_position.is_some() == enable
+                            && !matches!(self.terminal, Terminal::Xterm | Terminal::Tmux) =>
+                        {
+                            if !enable && self.terminal != Terminal::Alacritty {
+                                let slot = if self.multiplexer() {
+                                    &self.other_saved
+                                } else {
+                                    &self.saved
+                                };
+                                self.sgr.retain(|style| slot.sgr.contains(style));
+                            }
+                        }
+                        1049 if self.multiplexer() && enable => {
                             if self.normal_position.is_none() {
                                 self.swap_saved();
                                 self.save_cursor();
@@ -536,7 +632,7 @@ impl CursorTracker {
                             }
                             self.set_alt_screen(true);
                         }
-                        1049 if self.multiplexer => {
+                        1049 if self.multiplexer() => {
                             self.set_alt_screen(false);
                             if self.other_saved.position.is_some() {
                                 self.swap_saved();
@@ -544,8 +640,6 @@ impl CursorTracker {
                                 self.swap_saved();
                             }
                         }
-                        1048 if enable => self.save_cursor(),
-                        1048 => self.restore_cursor(),
                         1049 if enable => {
                             self.save_cursor();
                             self.set_alt_screen(true);
@@ -558,23 +652,36 @@ impl CursorTracker {
                     }
                 }
             }
+            // tmux and screen ignore CSI I, a and e.
+            b'I' | b'a' | b'e' if !plain || self.multiplexer() => {}
             b'A' | b'F' => {
                 self.move_up(param_or(&params, 0, 1));
                 if final_byte == b'F' {
                     self.col = 0;
                 }
             }
-            b'B' | b'E' => {
+            b'B' | b'E' | b'e' => {
                 if final_byte == b'E' {
                     self.col = 0;
                 }
                 self.move_down(param_or(&params, 0, 1));
             }
-            b'C' => {
+            b'C' | b'a' => {
                 self.col = self
                     .col
                     .saturating_add(param_or(&params, 0, 1))
                     .min(self.cols - 1)
+            }
+            b'I' => self.tab_forward(param_or(&params, 0, 1)),
+            b'b' if plain => {
+                let mut count = param_or(&params, 0, 1);
+                if self.terminal == Terminal::Tmux {
+                    // tmux stops repeating at the end of the line.
+                    count = count.min(self.cols.saturating_sub(self.col));
+                }
+                for _ in 0..count {
+                    self.printable_width(self.last_width);
+                }
             }
             b'D' => self.col = self.col.saturating_sub(param_or(&params, 0, 1)),
             b'Z' => {
@@ -583,15 +690,13 @@ impl CursorTracker {
             }
             b'G' | b'`' => self.col = param_or(&params, 0, 1).min(self.cols) - 1,
             b'H' | b'f' => {
-                self.row = param_or(&params, 0, 1).min(self.rows) - 1;
+                self.goto_row(param_or(&params, 0, 1));
                 self.col = param_or(&params, 1, 1).min(self.cols) - 1;
             }
-            b'd' => self.row = param_or(&params, 0, 1).min(self.rows) - 1,
+            b'd' => self.goto_row(param_or(&params, 0, 1)),
             // DECSTBM homes the cursor even when restoring the full screen.
             // Private mode restores (CSI ? ... r) share the final byte.
-            b'r' if params.len() <= 2
-                && self.csi.iter().all(|b| b.is_ascii_digit() || *b == b';') =>
-            {
+            b'r' if params.len() <= 2 && plain => {
                 let top = param_or(&params, 0, 1);
                 let bottom = match params.get(1) {
                     Some(Some(n)) if *n != 0 => (*n).min(self.rows),
@@ -599,23 +704,12 @@ impl CursorTracker {
                 };
                 if top < bottom {
                     self.margins = (top - 1, bottom - 1);
-                    self.set_position(0, 0);
+                    self.goto_row(1);
+                    self.col = 0;
                 }
             }
-            // Most terminals alias CSI s/u to ESC 7/8, but some only save the
-            // position. Without a terminal identity, keep just the attributes
-            // both would leave active, so a repaint never adds a wrong color.
-            b's' if self.csi.is_empty() && !self.csi_saves_rendition => {
-                self.saved.position = Some(self.position());
-                self.saved.csi_sgr.clone_from(&self.sgr);
-                self.saved.sgr.retain(|style| self.sgr.contains(style));
-            }
-            b'u' if self.csi.is_empty() && !self.csi_saves_rendition => {
-                self.sgr.retain(|style| self.saved.csi_sgr.contains(style));
-                self.restore_position();
-            }
-            b's' if self.csi.is_empty() => self.save_cursor(),
-            b'u' if self.csi.is_empty() => self.restore_cursor(),
+            b's' if self.csi.is_empty() => self.save_cursor_alias(),
+            b'u' if self.csi.is_empty() => self.restore_cursor_alias(),
             _ => {}
         }
     }
