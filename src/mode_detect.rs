@@ -267,10 +267,7 @@ impl Detector {
     /// Multi-mode sequences like `\x1b[?1049;25h` are handled — any of the
     /// listed numbers anywhere in the param list counts.
     fn is_alt_screen_mode(&self) -> bool {
-        self.params
-            .as_slice()
-            .split(|&b| b == b';')
-            .any(|n| matches!(n, b"47" | b"1047" | b"1049"))
+        private_modes(self.params.as_slice()).any(|mode| matches!(mode, 47 | 1047 | 1049))
     }
 
     fn is_bracketed_paste_mode(&self) -> bool {
@@ -293,6 +290,22 @@ impl Detector {
             .split(|&b| b == b';')
             .any(|n| n == b"1004")
     }
+}
+
+/// Accept either the detector's parameters or the original private-mode CSI.
+/// Embedded controls execute without separating the surrounding digits.
+pub(crate) fn private_modes(bytes: &[u8]) -> impl Iterator<Item = u16> + '_ {
+    bytes
+        .split(|b| matches!(b, b'?' | b';' | b'h' | b'l'))
+        .filter_map(|param| {
+            param
+                .iter()
+                .filter(|b| !b.is_ascii_control())
+                .try_fold(0u16, |value, &digit| {
+                    let digit = char::from(digit).to_digit(10)? as u16;
+                    value.checked_mul(10)?.checked_add(digit)
+                })
+        })
 }
 
 mod heapless_digits {

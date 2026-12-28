@@ -286,7 +286,7 @@ impl CursorTracker {
         self.saved_sgr.clone_from(&self.sgr);
     }
 
-    fn restore_cursor(&mut self) {
+    pub(crate) fn restore_cursor(&mut self) {
         self.sgr.clone_from(&self.saved_sgr);
         if let Some((col, row)) = self.saved {
             self.set_position(col, row);

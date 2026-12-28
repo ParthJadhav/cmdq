@@ -231,10 +231,7 @@ impl Screen {
     pub(super) fn enter_alt_screen(&mut self, sequence: &[u8]) {
         // Only 1049 saves and restores rendition. Modes 47 and 1047
         // switch buffers but leave color changes in effect on return.
-        // Embedded controls leave the parameter intact, as in mode_detect.
-        self.alt_saves_style = sequence
-            .split(|b| matches!(b, b'?' | b';' | b'h'))
-            .any(|param| param.iter().filter(|b| !b.is_ascii_control()).eq(b"1049"));
+        self.alt_saves_style = crate::mode_detect::private_modes(sequence).any(|mode| mode == 1049);
         if self.alt_saves_style {
             // 1049 overwrites the normal buffer's ESC 7 slot before switching.
             self.cursor.save_cursor();
@@ -243,7 +240,10 @@ impl Screen {
 
     pub(super) fn record_alt_screen(&mut self, alt_screen: bool) {
         self.cursor.set_alt_screen(alt_screen);
-        if !alt_screen {
+        if !alt_screen && self.alt_saves_style {
+            // The normal buffer's save is active again. ESC 7 in the
+            // alternate buffer updated only that buffer's rendition.
+            self.cursor.restore_cursor();
             self.alt_saves_style = false;
         }
         if let Ok(mut restore) = self.restore.lock() {
@@ -267,7 +267,7 @@ impl Screen {
         let _ = self.out.write_all(bytes);
         if track_cursor {
             self.cursor.feed(bytes);
-        } else if !self.alt_saves_style {
+        } else {
             self.cursor.feed_style(bytes);
         }
     }

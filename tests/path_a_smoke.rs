@@ -1726,9 +1726,34 @@ fn panel_repaint_1049_replaces_normal_cursor_save() {
         b"\x1b8first",
         false,
     );
+    check_repaint_color(
+        r"\033[0m\0337\033[31m\033[?1049h\033[?1049l\033[0m\0338",
+        b"\x1b8first",
+        true,
+    );
 }
 
 #[test]
 fn panel_repaint_handles_embedded_control_in_1049() {
     check_repaint_color(r"\033[?10\00049h\033[31m\033[?1049l", b"first", false);
+    check_repaint_color(r"\033[31m\033[?10\00049h\033[0m\033[?1049l", b"first", true);
+}
+
+#[test]
+fn panel_repaint_handles_zero_padded_1049() {
+    check_repaint_color(r"\033[?01049h\033[31m\033[?01049l", b"first", false);
+    check_repaint_color(r"\033[31m\033[?01049h\033[0m\033[?01049l", b"first", true);
+}
+
+#[test]
+fn panel_repaint_tracks_alternate_saves_during_1049() {
+    for (old, new) in [(31, 0), (0, 31)] {
+        check_repaint_color(
+            &format!(
+                r"\033[?47h\033[{old}m\0337\033[0m\033[?47l\033[?1049h\033[{new}m\0337\033[?1049l\033[?47h\0338\033[?47l"
+            ),
+            b"first",
+            new == 31,
+        );
+    }
 }
