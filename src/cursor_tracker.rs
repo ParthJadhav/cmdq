@@ -6,7 +6,7 @@
 
 use unicode_width::UnicodeWidthChar;
 
-const MAX_CSI_BYTES: usize = 4096;
+pub(crate) const MAX_CSI_BYTES: usize = 4096;
 type Rendition = Vec<(u8, String)>;
 
 #[derive(Debug, Clone)]
@@ -281,7 +281,7 @@ impl CursorTracker {
         self.sgr.iter().map(|(_, sequence)| sequence.as_bytes())
     }
 
-    fn save_cursor(&mut self) {
+    pub(crate) fn save_cursor(&mut self) {
         self.saved = Some(self.position());
         self.saved_sgr.clone_from(&self.sgr);
     }

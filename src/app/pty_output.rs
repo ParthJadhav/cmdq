@@ -90,7 +90,7 @@ fn signal_output_wakeup(tx: &Option<OutputWakeup>, armed: &AtomicBool) {
 }
 
 /// The marker and mode detectors that watch shell output, plus the tail of a
-/// mode sequence split across reads. That tail is held until it completes
+/// CSI sequence split across reads. That tail is held until it completes
 /// (or the shell exits), never timed out: programs and network links can
 /// pause anywhere inside a sequence, and a panel repaint written in the gap
 /// would splice into it.
@@ -125,7 +125,6 @@ impl OutputSniffer {
             combined.extend_from_slice(&chunk);
             combined
         };
-        let osc_events = self.osc.feed_with_offsets(&bytes);
         let mode_events = self.mode.feed_with_offsets(&bytes);
         let pending_len = self.mode.pending_len(bytes.len());
         let process_len = bytes.len().saturating_sub(pending_len);
@@ -138,7 +137,7 @@ impl OutputSniffer {
         }
         screen.begin_shell_output()?;
         let mut write_pos = 0usize;
-        let mut osc_events = osc_events.into_iter().peekable();
+        let mut osc_events = self.osc.feed_with_offsets(&bytes).into_iter().peekable();
         for ev in &mode_events {
             while let Some(osc_ev) = osc_events.next_if(|osc_ev| osc_ev.end <= ev.start) {
                 handle_osc_event(osc_ev.event, state, screen, shell)?;
@@ -167,7 +166,7 @@ impl OutputSniffer {
         Ok(())
     }
 
-    /// The shell exited: write out a mode sequence it never finished.
+    /// The shell exited: write out a sequence it never finished.
     pub(super) fn flush_pending(
         &mut self,
         state: &mut AppState,

@@ -234,6 +234,10 @@ impl Screen {
         self.alt_saves_style = sequence
             .split(|b| !b.is_ascii_digit())
             .any(|param| param == b"1049");
+        if self.alt_saves_style {
+            // 1049 overwrites the normal buffer's ESC 7 slot before switching.
+            self.cursor.save_cursor();
+        }
     }
 
     pub(super) fn record_alt_screen(&mut self, alt_screen: bool) {

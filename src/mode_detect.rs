@@ -43,6 +43,7 @@ enum State {
     Normal,
     AfterEsc,
     InCsi,
+    InCsiParams,
     /// `?` seen as the first intermediate byte after `\x1b[`. We're now
     /// collecting digits up to the final byte (`h` or `l`).
     InCsiPrivate,
@@ -116,6 +117,14 @@ impl Detector {
 
     fn step(&mut self, idx: usize, b: u8, out: &mut Vec<LocatedEvent>) {
         const ESC: u8 = 0x1B;
+        // Keep ordinary CSI (including SGR) intact across repaints, up to
+        // the cursor tracker's parameter limit plus the ESC [ introducer.
+        if let Some(start) = self.sequence_start
+            && idx - start >= crate::cursor_tracker::MAX_CSI_BYTES + 2
+        {
+            self.sequence_start = None;
+            self.state = State::InCsiDiscard;
+        }
         self.state = match self.state {
             State::Normal => {
                 if b == ESC {
@@ -125,6 +134,12 @@ impl Detector {
                     State::Normal
                 }
             }
+            _ if matches!(b, 0x18 | 0x1a) => {
+                self.sequence_start = None;
+                State::Normal
+            }
+            // Embedded controls execute without terminating ESC or CSI.
+            state if (b < 0x20 && b != ESC) || b == 0x7f => state,
             State::AfterEsc => match b {
                 b'[' => State::InCsi,
                 ESC => {
@@ -136,11 +151,12 @@ impl Detector {
                     State::Normal
                 }
             },
-            State::InCsi => match b {
-                b'?' => {
+            State::InCsi | State::InCsiParams => match b {
+                b'?' if matches!(self.state, State::InCsi) => {
                     self.params.clear();
                     State::InCsiPrivate
                 }
+                0x20..=0x3f => State::InCsiParams,
                 ESC => {
                     self.sequence_start = Some(idx);
                     State::AfterEsc

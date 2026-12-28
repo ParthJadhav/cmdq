@@ -1696,3 +1696,34 @@ fn panel_repaint_keeps_saved_rendition_per_buffer() {
         true,
     );
 }
+
+#[test]
+fn panel_repaint_preserves_split_sgr_reset() {
+    let h = Harness::spawn_configured("splitcolor", 30, 100, Some(150));
+    let mut writer = h.writer();
+    let mut output = Vec::new();
+    h.run_after_reserve(
+        &mut writer,
+        &mut output,
+        r#"printf '\033[31mfirst\033[0'; while [ ! -f "$HOME/resume" ]; do sleep 0.02; done; printf 'msecond\033[0m'"#,
+    );
+    let timeout = Duration::from_secs(5);
+    assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"\x1b[31mfirst")));
+    let start = output.len();
+    writer.write_all(b"draft").unwrap();
+    writer.flush().unwrap();
+    assert!(h.wait_for(&mut output, timeout, |s| contains(&s[start..], b"draft")));
+    std::fs::write(h.home.path().join("resume"), b"").unwrap();
+    assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"second\x1b[0m")));
+    h.shutdown();
+    assert!(contains(&output[start..], b"\x1b[0msecond"));
+}
+
+#[test]
+fn panel_repaint_1049_replaces_normal_cursor_save() {
+    check_repaint_color(
+        r"\033[31m\0337\033[0m\033[?1049h\033[?1049l\0338",
+        b"\x1b8first",
+        false,
+    );
+}
