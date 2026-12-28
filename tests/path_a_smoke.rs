@@ -1559,6 +1559,20 @@ fn check_terminal_color(prefix: &str, first: &[u8], red: bool, version: &str) {
 }
 
 #[test]
+fn panel_repaint_ignores_charset_designation_during_mouse_capture() {
+    let repaint = repaint_before_second_write(r"\033[H\033[?1000h\033(B\033[?1000l", b"first");
+    assert!(repaint.ends_with("\x1b[1;6H"), "{repaint:?}");
+
+    let repaint = repaint_before_second_write(
+        r"\033[H\033[?1000h\033[3;4H\033[31m\033(B\033[?1000l",
+        b"first",
+    );
+    let restored = repaint.rsplit_once("\x1b[0m").unwrap().1;
+    assert!(restored.contains("\x1b[3;9H"), "{repaint:?}");
+    assert!(restored.contains("\x1b[31m"), "{repaint:?}");
+}
+
+#[test]
 fn panel_repaint_restores_cursor_saved_during_mouse_capture() {
     let repaint = repaint_before_second_write(
         r"\033[5;1H\0337\033[H\033[?1000h\033[3;4H\033[?1048h\033[7;2H\033[?1000l\033[?1048l",

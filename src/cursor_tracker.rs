@@ -19,6 +19,7 @@ struct SavedRendition {
 enum State {
     Ground,
     Esc,
+    EscIntermediate,
     Csi,
     Osc,
     String,
@@ -171,21 +172,31 @@ impl CursorTracker {
             _ if matches!(b, 0x18 | 0x1a) => self.state = State::Ground,
             _ if b == 0x1b => self.state = State::Esc,
             // Other controls execute without interrupting ESC or CSI.
-            State::Ground | State::Esc | State::Csi if b < 0x20 || b == 0x7f => match b {
-                b'\r' => self.col = 0,
-                b'\n'..=0x0c => self.linefeed(),
-                0x08 => self.col = self.col.saturating_sub(1),
-                b'\t' => {
-                    let next = ((self.col / 8) + 1).saturating_mul(8);
-                    self.col = next.min(self.cols.saturating_sub(1));
+            State::Ground | State::Esc | State::EscIntermediate | State::Csi
+                if b < 0x20 || b == 0x7f =>
+            {
+                match b {
+                    b'\r' => self.col = 0,
+                    b'\n'..=0x0c => self.linefeed(),
+                    0x08 => self.col = self.col.saturating_sub(1),
+                    b'\t' => {
+                        let next = ((self.col / 8) + 1).saturating_mul(8);
+                        self.col = next.min(self.cols.saturating_sub(1));
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
             State::Ground => match b {
                 0x20..=0x7e => self.printable_width(1),
                 0xc2..=0xf4 => self.start_utf8(b),
                 _ => {}
             },
+            // ESC intermediates form a sequence with the following final byte.
+            // For example, ESC ( B selects ASCII without printing the B.
+            State::Esc | State::EscIntermediate if (0x20..=0x2f).contains(&b) => {
+                self.state = State::EscIntermediate;
+            }
+            State::EscIntermediate => self.state = State::Ground,
             State::Esc => match b {
                 b'[' => {
                     self.csi.clear();
