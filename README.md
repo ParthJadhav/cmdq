@@ -89,8 +89,9 @@ forward_ctrl_x = false
 
 `forward_ctrl_x = false` prevents an accidental Ctrl-X at an empty prompt from
 arming a readline chord and consuming the next character. Ctrl-X is still
-forwarded after prompt text has been entered. Set it to `true` if you rely on
-readline's Ctrl-X chords from an empty prompt.
+forwarded once the prompt has text or may have it, for example after Up, Tab or
+Ctrl-R, so Up then Ctrl-X Ctrl-E edits the recalled command. Set it to `true` if
+you rely on readline's Ctrl-X chords from an empty prompt.
 
 `CMDQ_PANEL_DELAY_MS`, `CMDQ_PANEL_MAX_ROWS`, and `CMDQ_FORWARD_CTRL_X`
 override the matching file settings. Use `cmdq config --print` to inspect the

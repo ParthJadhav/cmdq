@@ -38,6 +38,9 @@ release must be 0.5.0 or later:
   has run, not only at the first prompt. The lines used to run at once.
 - Loops typed at a Bash prompt run much faster. A hook used to run in full for
   every command inside the loop.
+- Ctrl-X reaches the shell after history navigation or completion, so Up then
+  Ctrl-X Ctrl-E edits the recalled command. It used to be absorbed as if the
+  prompt were empty.
 
 ### Changed
 

@@ -245,8 +245,9 @@ pub(super) fn handle_key(
 
     // At an empty prompt Ctrl-X is almost always a reflex to start or resume
     // the queue. Forwarding it makes readline wait for a chord and silently
-    // consumes the next character. Preserve readline chords once the user has
-    // begun typing, and allow the legacy behavior to be configured explicitly.
+    // consumes the next character. Preserve readline chords once the line has
+    // or may have text, and allow the legacy behavior to be configured
+    // explicitly.
     if !editor_owns
         && is_ctrl_x(&key)
         && matches!(state.shell_state, ShellState::AtPrompt)
@@ -268,6 +269,7 @@ pub(super) fn handle_key(
         let submitted_prompt_line = if at_prompt {
             state.prompt.on_key(&key)
         } else {
+            state.prompt.invalidate();
             None
         };
         // Preserve application-cursor keys (SS3), modified function keys,
@@ -489,6 +491,7 @@ pub(super) fn handle_paste(text: String, state: &mut AppState, shell: &mut Shell
             if state.shell_state == ShellState::AtPrompt && !state.effective_passthrough() {
                 state.prompt.on_paste(&text, state.child.bracketed_paste)
             } else {
+                state.prompt.invalidate();
                 None
             };
         if state.child.bracketed_paste {
