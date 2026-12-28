@@ -39,6 +39,7 @@ pub struct CursorTracker {
     saved_sgr: Rendition,
     other_saved_sgr: Rendition,
     normal_position: Option<(u16, u16)>,
+    csi_saves_rendition: bool,
     sgr_stack: Option<Vec<SavedRendition>>,
     utf8: [u8; 4],
     utf8_len: usize,
@@ -60,6 +61,7 @@ impl CursorTracker {
             saved_sgr: Vec::new(),
             other_saved_sgr: Vec::new(),
             normal_position: None,
+            csi_saves_rendition: true,
             sgr_stack: None,
             utf8: [0; 4],
             utf8_len: 0,
@@ -70,12 +72,13 @@ impl CursorTracker {
     // TERM=xterm-256color is also used by terminals that ignore XTPUSHSGR.
     // Only assume support for a conservative range of actual xterm releases.
     pub fn with_xterm_version(mut self, version: &str) -> Self {
-        if version
+        let release = version
             .strip_prefix("XTerm(")
             .and_then(|v| v.strip_suffix(')'))
-            .and_then(|v| v.parse::<u16>().ok())
-            .is_some_and(|v| v >= 390)
-        {
+            .and_then(|v| v.parse::<u16>().ok());
+        // Only identified xterm sessions can rely on CSI s/u being DEC aliases.
+        self.csi_saves_rendition = release.is_some();
+        if release.is_some_and(|v| v >= 390) {
             self.sgr_stack = Some(Vec::new());
         }
         self
@@ -198,6 +201,7 @@ impl CursorTracker {
                     // RIS homes the cursor, unlike startup on the last shell row.
                     *self = Self {
                         row: 0,
+                        csi_saves_rendition: self.csi_saves_rendition,
                         sgr_stack: self.sgr_stack.as_ref().map(|_| Vec::new()),
                         ..Self::new(self.cols, self.rows)
                     };
@@ -307,6 +311,10 @@ impl CursorTracker {
 
     fn restore_cursor(&mut self) {
         self.sgr.clone_from(&self.saved_sgr);
+        self.restore_position();
+    }
+
+    fn restore_position(&mut self) {
         if let Some((col, row)) = self.saved {
             self.set_position(col, row);
         }
@@ -475,6 +483,11 @@ impl CursorTracker {
                 self.col = param_or(&params, 1, 1).min(self.cols) - 1;
             }
             b'd' => self.row = param_or(&params, 0, 1).min(self.rows) - 1,
+            // Assume position-only CSI saves unless the terminal is known.
+            b's' if self.csi.is_empty() && !self.csi_saves_rendition => {
+                self.saved = Some(self.position());
+            }
+            b'u' if self.csi.is_empty() && !self.csi_saves_rendition => self.restore_position(),
             b's' if self.csi.is_empty() => self.save_cursor(),
             b'u' if self.csi.is_empty() => self.restore_cursor(),
             _ => {}

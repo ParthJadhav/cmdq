@@ -1520,6 +1520,22 @@ fn panel_repaint_respects_cursor_style_restore() {
 }
 
 #[test]
+fn panel_repaint_csi_restore_moves_cursor_without_changing_color() {
+    check_repaint_color(r"\033[31m\033[s\033[0m\033[u", b"\x1b[ufirst", false);
+    let repaint =
+        repaint_before_second_write(r"\033[3;4H\033[s\033[7;2H\033[31m\033[u", b"\x1b[ufirst");
+    let restored = repaint.rsplit_once("\x1b[0m").unwrap().1;
+    assert!(restored.contains("\x1b[3;9H"), "{repaint:?}");
+    assert!(restored.contains("\x1b[31m"), "{repaint:?}");
+    check_terminal_color(
+        r"\033[31m\033[s\033[0m\033[u",
+        b"\x1b[ufirst",
+        true,
+        "XTerm(390)",
+    );
+}
+
+#[test]
 fn panel_repaint_respects_passthrough_style_reset() {
     check_repaint_color(r"\033[31m\033[?1000h\033[?1000l", b"first", true);
     check_repaint_color(r"\033[31m\033[?1000h\033[0m\033[?1000l", b"first", false);
