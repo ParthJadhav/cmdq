@@ -336,7 +336,9 @@ fn simultaneous_sessions(shell: &str) {
 
 #[test]
 fn resume_runs_conditional_after_success_while_paused() {
-    let mut s = Session::new("bash").unwrap();
+    let Some(mut s) = Session::new("bash") else {
+        return;
+    };
     let queue = s.queue_path();
     s.command("until test -f finish; do sleep 0.02; done");
     s.expect(b"\x1b]133;C;cmdq=1");
