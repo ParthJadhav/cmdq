@@ -37,6 +37,11 @@ pub(super) fn toggle_queue_pause(state: &mut AppState, shell: &mut ShellInput<'_
         }
         state.forget_resume_cwd_warning();
     }
+    let prev_exit = if state.queue.paused {
+        state.last_exit_code
+    } else {
+        None
+    };
     state.queue.paused = !was_paused;
     if starting_queue {
         state.force_queue = false;
@@ -50,7 +55,7 @@ pub(super) fn toggle_queue_pause(state: &mut AppState, shell: &mut ShellInput<'_
     }
     state.set_status_as(StatusKind::Routine, "queue resumed");
     if was_paused && matches!(state.shell_state, ShellState::AtPrompt) && !state.queue.is_empty() {
-        dispatch_next_eligible(state, None, shell);
+        dispatch_next_eligible(state, prev_exit, shell);
     }
 }
 

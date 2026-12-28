@@ -601,6 +601,61 @@ fn resume_paused_queue_at_prompt_waits_for_edit_to_finish() {
     assert!(state.status.contains("finish or cancel"));
 }
 
+fn resume_conditional_after_pause(exit: i32, editing: bool) -> (AppState, Vec<u8>) {
+    let mut state = make_state();
+    state.command_started_at = Some(Instant::now() - panel_delay());
+    state.queue.push("echo done", true);
+    state.queue_dirty = true;
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let mut writer: Shell = Box::new(VecWriter(buf.clone()));
+    let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    if editing {
+        state.editor.load_for_edit(0, "echo done", true);
+    } else {
+        handle_key(ctrl_x, &mut state, &mut writer);
+        assert!(state.queue.paused);
+    }
+
+    lifecycle::command_ended(&mut state, Some(exit));
+    assert!(!handle_command_end(&mut state, Some(exit), &mut writer));
+    assert!(state.queue.paused);
+    assert_eq!(state.queue.len(), 1);
+    assert!(buf.lock().unwrap().is_empty());
+    if editing {
+        handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut state,
+            &mut writer,
+        );
+        assert!(state.editor.editing_index.is_none());
+    }
+
+    handle_key(ctrl_x, &mut state, &mut writer);
+    assert!(!state.queue.paused);
+    assert!(state.queue.is_empty());
+    assert!(Queue::load_or_default(&state.queue_path).is_empty());
+    (state, buf.lock().unwrap().clone())
+}
+
+#[test]
+fn resume_conditional_after_manual_pause_uses_success() {
+    let (_, output) = resume_conditional_after_pause(0, false);
+    assert_eq!(output, b"echo done\n");
+}
+
+#[test]
+fn resume_conditional_after_edit_pause_uses_success() {
+    let (_, output) = resume_conditional_after_pause(0, true);
+    assert_eq!(output, b"echo done\n");
+}
+
+#[test]
+fn resume_conditional_after_failure_skips_command() {
+    let (state, output) = resume_conditional_after_pause(1, false);
+    assert!(output.is_empty());
+    assert!(state.status.contains("skipped chained item"));
+}
+
 #[test]
 fn resume_paused_queue_at_prompt_does_not_fake_success_for_conditional() {
     let mut state = make_state();
@@ -2813,6 +2868,27 @@ fn skipped_batch_remains_recoverable_after_later_command_dispatches() {
     assert_eq!(s.queue.len(), 2);
     assert!(s.queue.paused);
     assert_eq!(&*buf.lock().unwrap(), b"echo run\n");
+}
+
+#[test]
+fn ctrl_x_starts_built_queue_without_reusing_previous_success() {
+    let mut state = make_state();
+    lifecycle::command_ended(&mut state, Some(0));
+    state.force_queue = true;
+    state.queue.push("echo unrelated", true);
+    state.queue_dirty = true;
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let mut writer: Shell = Box::new(VecWriter(buf.clone()));
+
+    handle_key(
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+        &mut state,
+        &mut writer,
+    );
+
+    assert!(state.queue.is_empty());
+    assert!(buf.lock().unwrap().is_empty());
+    assert!(state.status.contains("skipped chained item"));
 }
 
 #[test]
