@@ -3417,3 +3417,108 @@ fn selective_pop_keeps_cancelled_attributes_off() {
         assert_eq!(cursor.shell_style().next(), None, "attribute {attribute}");
     }
 }
+
+fn terminal_cursor() -> crate::cursor_tracker::CursorTracker {
+    crate::cursor_tracker::CursorTracker::new(100, 30).with_xterm_version("")
+}
+
+#[test]
+fn oversized_scroll_region_homes_the_cursor() {
+    for (region, position) in [("1;999", (0, 0)), ("40;999", (3, 4))] {
+        let mut cursor = terminal_cursor();
+        cursor.feed(format!("\x1b[5;4H\x1b[{region}r").as_bytes());
+        assert_eq!(cursor.position(), position, "{region}");
+    }
+}
+
+#[test]
+fn escape_line_moves_and_back_tabs_are_followed() {
+    for (movement, position) in [
+        ("\n\x1bM", (3, 4)),
+        ("\x1bD", (3, 5)),
+        ("\x1bE", (0, 5)),
+        ("\t\x1b[Z", (0, 4)),
+        ("\t\t\x1b[Z", (8, 4)),
+        ("\t\t\x1b[9Z", (0, 4)),
+        ("\x1b[20`", (19, 4)),
+    ] {
+        let mut cursor = terminal_cursor();
+        cursor.feed(format!("\x1b[5;4H{movement}").as_bytes());
+        assert_eq!(cursor.position(), position, "{movement:?}");
+    }
+}
+
+#[test]
+fn line_moves_stop_at_the_scroll_region() {
+    for (row, movement, end) in [
+        (6, "\n", 6),
+        (6, "\x1bD", 6),
+        (6, "\x1b[9B", 6),
+        (3, "\x1bM", 3),
+        (3, "\x1b[9A", 3),
+        (2, "\x1bM", 1),
+        (7, "\n", 8),
+        (30, "\n", 30),
+    ] {
+        let mut cursor = terminal_cursor();
+        cursor.feed(format!("\x1b[3;6r\x1b[{row};1H{movement}").as_bytes());
+        assert_eq!(cursor.position(), (0, end - 1), "{row} {movement:?}");
+    }
+
+    let mut cursor = terminal_cursor();
+    cursor.feed(b"\x1b[3;6r\x1b[5;1H");
+    cursor.feed(&[b'x'; 350]);
+    assert_eq!(cursor.position(), (50, 5));
+}
+
+#[test]
+fn ambiguous_cursor_restore_replays_only_certain_colors() {
+    let red: &[&[u8]] = &[b"\x1b[31m"];
+    for (sequence, expected) in [
+        // One slot replaces red, separate slots keep it.
+        ("\x1b[31m\x1b7\x1b[0m\x1b[s\x1b8", &[][..]),
+        ("\x1b7\x1b[31m\x1b[s\x1b8", &[]),
+        ("\x1b[31m\x1b7\x1b[1m\x1b[s\x1b8", red),
+        // Terminals disagree on whether CSI u restores the rendition.
+        ("\x1b[s\x1b[31m\x1b[u", &[]),
+        ("\x1b[31m\x1b[s\x1b[0m\x1b[u", &[]),
+        ("\x1b[31m\x1b[s\x1b[1m\x1b[u", red),
+        // The child's restore itself is never replayed.
+        ("\x1b[s\x1b[u\x1b(0", &[]),
+    ] {
+        let mut cursor = terminal_cursor();
+        cursor.feed(sequence.as_bytes());
+        assert_eq!(
+            cursor.shell_style().collect::<Vec<_>>(),
+            expected,
+            "{sequence:?}"
+        );
+    }
+}
+
+#[test]
+fn tmux_keeps_the_1049_cursor_apart_from_the_saved_cursor() {
+    let sequence = b"\x1b[5;1H\x1b[31m\x1b7\x1b[10;1H\x1b[32m\x1b[?1049h\x1b[H\x1b[0m\x1b[?1049l";
+    for (term, in_tmux, row, color) in [
+        ("tmux-256color", false, 4, b"\x1b[31m"),
+        ("screen", false, 4, b"\x1b[31m"),
+        ("xterm-256color", true, 4, b"\x1b[31m"),
+        ("xterm-256color", false, 9, b"\x1b[32m"),
+    ] {
+        let mut cursor = terminal_cursor().with_multiplexer(term, in_tmux);
+        cursor.feed(sequence);
+        assert_eq!(cursor.position(), (0, 9), "{term}");
+        assert_eq!(cursor.shell_style().collect::<Vec<_>>(), [b"\x1b[32m"]);
+        cursor.feed(b"\x1b8");
+        assert_eq!(cursor.position(), (0, row), "{term}");
+        assert_eq!(cursor.shell_style().collect::<Vec<_>>(), [color]);
+    }
+}
+
+#[test]
+fn tmux_shares_one_saved_cursor_between_buffers() {
+    let mut cursor = terminal_cursor().with_multiplexer("tmux-256color", false);
+    cursor.feed(b"\x1b[5;1H\x1b7\x1b[?1049h\x1b[7;3H\x1b[31m\x1b7\x1b[?1049l\x1b8");
+    assert_eq!(cursor.position(), (2, 6));
+    assert_eq!(cursor.shell_style().collect::<Vec<_>>(), [b"\x1b[31m"]);
+}

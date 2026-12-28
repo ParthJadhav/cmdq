@@ -83,13 +83,14 @@ pub(super) struct Screen {
 
 impl Screen {
     pub(super) fn new(pty: ShellPty, restore: SharedRestoreState, cols: u16, rows: u16) -> Self {
-        // Multiplexers may inherit the outer terminal's XTERM_VERSION.
-        let version = std::env::var("TERM")
+        let term = std::env::var("TERM").unwrap_or_default();
+        let version = std::env::var("XTERM_VERSION")
             .ok()
-            .filter(|term| term == "xterm" || term.starts_with("xterm-"))
-            .and_then(|_| std::env::var("XTERM_VERSION").ok());
+            .filter(|_| term == "xterm" || term.starts_with("xterm-"));
+        // Multiplexers may inherit the outer terminal's XTERM_VERSION.
         let cursor = CursorTracker::new(cols, rows)
-            .with_xterm_version(version.as_deref().unwrap_or_default());
+            .with_xterm_version(version.as_deref().unwrap_or_default())
+            .with_multiplexer(&term, std::env::var_os("TMUX").is_some());
         Self {
             out: Terminal::new(),
             pty,
@@ -147,12 +148,9 @@ impl Screen {
         Ok(())
     }
 
-    fn restore_shell_style(&mut self, (col, row): (u16, u16)) -> Result<()> {
+    fn restore_shell_style(&mut self) -> Result<()> {
         for style in self.cursor.shell_style() {
             self.out.write_all(style)?;
-        }
-        if self.cursor.style_moves_cursor() {
-            self.out.queue(MoveTo(col, row))?;
         }
         Ok(())
     }
@@ -177,7 +175,7 @@ impl Screen {
             panel::reserve(&mut self.out, height, rows, cols, shell_cursor)?;
         }
         self.layout = desired;
-        self.restore_shell_style((shell_cursor.0, shell_cursor.1.min(self.shell_rows() - 1)))?;
+        self.restore_shell_style()?;
         Ok(())
     }
 
@@ -286,7 +284,7 @@ impl Screen {
                     new_rows,
                     self.cursor.position(),
                 )?;
-                self.restore_shell_style((col, row))?;
+                self.restore_shell_style()?;
                 self.cursor.set_size(new_cols, new_rows);
                 self.cursor.set_position(col, row);
                 self.deferred_panel_reflow_rows =
@@ -303,7 +301,7 @@ impl Screen {
             self.cursor.set_size(new_cols, new_rows);
             self.cursor
                 .set_position(col, row.saturating_add(new_rows - old_rows));
-            self.restore_shell_style(self.cursor.position())?;
+            self.restore_shell_style()?;
         }
         Ok(())
     }
@@ -333,8 +331,9 @@ impl Screen {
         if self.paint.at.elapsed() < PANEL_MIN_REPAINT_INTERVAL {
             return Ok(true);
         }
-        self.begin_panel_output()?;
-        let painted_cursor = panel::paint(
+        // The panel resets attributes anyway, so also cover untracked ones.
+        self.out.write_all(b"\x1b[0m")?;
+        panel::paint(
             &mut self.out,
             view,
             height,
@@ -343,7 +342,7 @@ impl Screen {
             cursor_in_input,
             self.cursor.position(),
         )?;
-        self.restore_shell_style(painted_cursor)?;
+        self.restore_shell_style()?;
         self.paint.painted(key);
         Ok(false)
     }

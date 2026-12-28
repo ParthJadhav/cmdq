@@ -311,9 +311,9 @@ pub fn paint(
     total_cols: u16,
     cursor_in_input: bool,
     shell_cursor: (u16, u16),
-) -> io::Result<(u16, u16)> {
+) -> io::Result<()> {
     if panel_height == 0 || panel_height >= total_rows {
-        return Ok(shell_cursor);
+        return Ok(());
     }
     let top = total_rows - panel_height;
 
@@ -327,17 +327,21 @@ pub fn paint(
         cursor_in_input.then_some(col)
     };
 
-    let (col, row) = if let Some(cursor_col) = input_col {
-        (cursor_col as u16, top + panel_height.saturating_sub(1))
+    if let Some(cursor_col) = input_col {
+        let input_row = top + panel_height.saturating_sub(1);
+        let col = (cursor_col as u16).min(total_cols.saturating_sub(1));
+        out.queue(MoveTo(col, input_row))?;
+        out.queue(Show)?;
     } else {
-        shell_cursor
-    };
-    let col = col.min(total_cols.saturating_sub(1));
-    let row = row.min(total_rows.saturating_sub(1));
-    out.queue(MoveTo(col, row))?;
-    out.queue(Show)?;
-    out.flush()?;
-    Ok((col, row))
+        let (col, row) = shell_cursor;
+        out.queue(MoveTo(
+            col.min(total_cols.saturating_sub(1)),
+            row.min(total_rows.saturating_sub(1)),
+        ))?;
+        out.queue(Show)?;
+    }
+
+    out.flush()
 }
 
 // COLORFGBG ends in the background palette index when the terminal supplies it.

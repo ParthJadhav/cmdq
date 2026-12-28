@@ -75,6 +75,7 @@ impl Harness {
         cmd.arg("--shell");
         cmd.arg("/bin/bash");
         cmd.env("TERM", "xterm-256color");
+        cmd.env_remove("TMUX");
         if version.is_empty() {
             cmd.env_remove("XTERM_VERSION");
         } else {
@@ -1527,7 +1528,7 @@ fn panel_repaint_respects_cursor_style_restore() {
 fn panel_repaint_csi_restore_moves_cursor_without_changing_color() {
     check_repaint_color(r"\033[31m\033[s\033[0m\033[u", b"\x1b[ufirst", false);
     let repaint =
-        repaint_before_second_write(r"\033[3;4H\033[s\033[7;2H\033[31m\033[u", b"\x1b[ufirst");
+        repaint_before_second_write(r"\033[31m\033[3;4H\033[s\033[7;2H\033[u", b"\x1b[ufirst");
     let restored = repaint.rsplit_once("\x1b[0m").unwrap().1;
     assert!(restored.contains("\x1b[3;9H"), "{repaint:?}");
     assert!(restored.contains("\x1b[31m"), "{repaint:?}");
@@ -1540,23 +1541,17 @@ fn panel_repaint_csi_restore_moves_cursor_without_changing_color() {
 }
 
 #[test]
-fn panel_repaint_defers_ambiguous_color_restore_to_terminal() {
-    let repaint = repaint_before_second_write(r"\033[0m\033[s\033[31m\033[u", b"\x1b[ufirst");
-    let restored = repaint.rsplit_once("\x1b[0m").unwrap().1;
-    // Position-only terminals keep red. Xterm restores the saved default
-    // even when it hasn't advertised its version.
-    assert!(
-        restored.contains("\x1b[31m\x1b[u\x1b[30;10H"),
-        "{repaint:?}"
-    );
-
-    let repaint = repaint_before_second_write(
-        r"\033[3;4H\033[31m\033[s\033[0m\033[u\033[39m",
-        b"\x1b[39mfirst",
-    );
-    let restored = repaint.rsplit_once("\x1b[0m").unwrap().1;
-    assert!(restored.contains("\x1b[u\x1b[39m"), "{repaint:?}");
-    assert!(restored.ends_with("\x1b[3;9H"), "{repaint:?}");
+fn panel_repaint_never_replays_an_ambiguous_restore() {
+    // Terminals disagree on whether CSI u restores the rendition, and replaying
+    // it would also reset the character set.
+    for (prefix, first) in [
+        (r"\033[0m\033[s\033[31m\033[u", &b"\x1b[ufirst"[..]),
+        (r"\033[31m\0337\033[0m\033[s\0338", &b"\x1b8first"[..]),
+    ] {
+        let repaint = repaint_before_second_write(prefix, first);
+        assert!(!repaint.contains("\x1b[31m"), "{repaint:?}");
+        assert!(!repaint.contains("\x1b[u"), "{repaint:?}");
+    }
 }
 
 #[test]
@@ -1565,6 +1560,8 @@ fn panel_repaint_tracks_line_moves_during_mouse_capture() {
         (r"\033[4F", "\x1b[1;6H"),
         (r"\033[E", "\x1b[6;6H"),
         (r"\033[0F", "\x1b[4;6H"),
+        // The terminal line discipline adds a carriage return to the newline.
+        (r"\n\033M", "\x1b[5;6H"),
     ] {
         let repaint = repaint_before_second_write(
             &format!(r"\033[H\033[?1000h\033[5;4H{movement}\033[?1000l"),
@@ -1613,7 +1610,7 @@ fn panel_repaint_ignores_charset_designation_during_mouse_capture() {
 
 #[test]
 fn panel_repaint_homes_after_scroll_region_change_during_mouse_capture() {
-    for region in [r"\033[1;30r", r"\033[r", r"\033[2;20r"] {
+    for region in [r"\033[1;30r", r"\033[r", r"\033[2;20r", r"\033[1;999r"] {
         let repaint = repaint_before_second_write(
             &format!(r"\033[H\033[?1000h\033[5;4H{region}\033[?1000l"),
             b"first",
