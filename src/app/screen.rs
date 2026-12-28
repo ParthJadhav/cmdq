@@ -94,11 +94,16 @@ impl Screen {
         let version = std::env::var("XTERM_VERSION")
             .ok()
             .filter(|_| term == "xterm" || term.starts_with("xterm-"));
-        // Alacritty falls back to xterm's TERM when its own is not installed.
-        let alacritty = term == "xterm-256color"
-            && version.is_none()
-            && std::env::var_os("ALACRITTY_WINDOW_ID").is_some();
-        let term = if alacritty { "alacritty" } else { &term };
+        // Alacritty and kitty may run with xterm's TERM, for example when their
+        // own is not installed.
+        let generic = term == "xterm-256color" && version.is_none();
+        let term = if generic && std::env::var_os("ALACRITTY_WINDOW_ID").is_some() {
+            "alacritty"
+        } else if generic && std::env::var_os("KITTY_WINDOW_ID").is_some() {
+            "xterm-kitty"
+        } else {
+            &term
+        };
         // Multiplexers may inherit the outer terminal's XTERM_VERSION.
         let cursor = CursorTracker::new(cols, rows)
             .with_xterm_version(version.as_deref().unwrap_or_default())

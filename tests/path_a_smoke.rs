@@ -49,7 +49,7 @@ impl Harness {
         Self::spawn_terminal(suffix, rows, cols, delay_ms, "")
     }
 
-    /// `version` is the terminal's `XTERM_VERSION`, or `tmux` to run inside tmux.
+    /// `version` is the terminal's `XTERM_VERSION`, or `tmux` or `kitty`.
     fn spawn_terminal(
         suffix: &str,
         rows: u16,
@@ -87,9 +87,12 @@ impl Harness {
         cmd.env("BASH_SILENCE_DEPRECATION_WARNING", "1");
         cmd.env_remove("TMUX");
         cmd.env_remove("ALACRITTY_WINDOW_ID");
+        cmd.env_remove("KITTY_WINDOW_ID");
         cmd.env_remove("XTERM_VERSION");
         if version == "tmux" {
             cmd.env("TMUX", "/nonexistent/tmux,1,0");
+        } else if version == "kitty" {
+            cmd.env("KITTY_WINDOW_ID", "1");
         } else if !version.is_empty() {
             cmd.env("XTERM_VERSION", version);
         }
@@ -1896,9 +1899,29 @@ fn panel_repaint_respects_popped_rendition() {
 }
 
 #[test]
-fn panel_repaint_ignores_optional_stack_on_unknown_terminals() {
-    check_repaint_color(r"\033[31m\033[#{\033[0m\033[#}", b"\x1b[#}first", false);
-    check_repaint_color(r"\033[#{\033[31m\033[#}", b"\x1b[#}first", true);
+fn panel_repaint_never_replays_an_ambiguous_pop() {
+    // An xterm that is too old or reached over SSH may or may not pop.
+    for version in ["", "XTerm(379)"] {
+        for (prefix, red) in [
+            (r"\033[31m\033[#{\033[0m\033[#}", false),
+            (r"\033[#{\033[31m\033[#}", false),
+            (r"\033[31m\033[#{\033[1m\033[#}", true),
+        ] {
+            check_terminal_color(prefix, b"\x1b[#}first", red, version);
+        }
+    }
+}
+
+#[test]
+fn panel_repaint_ignores_escapes_inside_kitty_titles() {
+    let repaint = terminal_repaint(
+        r"\033[H\033]0;\033[31mfoo\007",
+        b"\x1b[31mfoo\x07first",
+        "kitty",
+    );
+    let restored = repaint.rsplit_once("\x1b[0m").unwrap().1;
+    assert!(restored.ends_with("\x1b[1;6H"), "{repaint:?}");
+    assert!(!restored.contains("\x1b[31m"), "{repaint:?}");
 }
 
 #[test]

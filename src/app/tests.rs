@@ -3643,6 +3643,50 @@ fn multiplexer_window_titles_do_not_move_the_cursor() {
 }
 
 #[test]
+fn kitty_strings_end_only_at_a_terminator() {
+    for string in [
+        "\x1b]0;a\x1b[5;4H\x1b[31mb\x07",
+        "\x1b]0;a\x1b[31mb\x1b\\",
+        "\x1b]0;a\x1b\x07",
+        "\x1bPa\x1b[31mb\x1b\\",
+        "\x1b_a\x1b[31mb\x1b\x1b\\",
+        "\x1b_a\x18\x1b[31mb\x07",
+    ] {
+        let mut cursor = terminal_cursor().with_multiplexer("xterm-kitty", false);
+        cursor.feed(format!("\x1b[H{string}first").as_bytes());
+        assert_eq!(cursor.position(), (5, 0), "{string:?}");
+        assert_eq!(cursor.shell_style().next(), None, "{string:?}");
+    }
+}
+
+#[test]
+fn uncertain_rendition_pops_keep_only_certain_colors() {
+    let red: &[&[u8]] = &[b"\x1b[31m"];
+    for (sequence, term, expected) in [
+        ("\x1b[#{\x1b[31m\x1b[#}", "xterm-256color", &[][..]),
+        ("\x1b[31m\x1b[#{\x1b[0m\x1b[#}", "xterm-256color", &[]),
+        ("\x1b[31m\x1b[#{\x1b[1m\x1b[#}", "xterm-256color", red),
+        ("\x1b[31m\x1b[#p\x1b[32m\x1b[#q", "xterm-256color", &[]),
+        // A selective pop leaves the other attributes alone everywhere.
+        ("\x1b[31#{\x1b[31;44m\x1b[#}", "xterm-256color", red),
+        // Nothing was pushed, so there is nothing to disagree about.
+        ("\x1b[31m\x1b[#}", "xterm-256color", red),
+        // These are known to ignore the stack.
+        ("\x1b[#{\x1b[31m\x1b[#}", "alacritty", red),
+        ("\x1b[#{\x1b[31m\x1b[#}", "tmux-256color", red),
+        ("\x1b[#{\x1b[31m\x1b[#}", "screen", red),
+    ] {
+        let mut cursor = terminal_cursor().with_multiplexer(term, false);
+        cursor.feed(sequence.as_bytes());
+        assert_eq!(
+            cursor.shell_style().collect::<Vec<_>>(),
+            expected,
+            "{term} {sequence:?}"
+        );
+    }
+}
+
+#[test]
 fn tmux_repeats_only_directly_after_a_character() {
     for (sequence, col) in [
         ("x\x1b[3b", 4),

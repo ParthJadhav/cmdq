@@ -31,6 +31,7 @@ struct SavedCursor {
 enum Terminal {
     Unknown,
     Alacritty,
+    Kitty,
     Screen,
     Tmux,
     Xterm,
@@ -47,12 +48,12 @@ enum State {
     String,
     /// A DCS string before its payload, which tmux treats differently.
     DcsHeader,
-    /// A string that only ESC \ ends, or also BEL when it is an OSC.
+    /// A string that only ESC \ ends, or also BEL.
     Payload {
-        osc: bool,
+        bel: bool,
     },
     PayloadEsc {
-        osc: bool,
+        bel: bool,
     },
     Utf8,
 }
@@ -78,7 +79,9 @@ pub struct CursorTracker {
     sgr: Rendition,
     normal_position: Option<(u16, u16)>,
     terminal: Terminal,
-    sgr_stack: Option<Vec<SavedRendition>>,
+    sgr_stack: Vec<SavedRendition>,
+    /// Whether the terminal is known to support that stack.
+    sgr_stack_certain: bool,
     utf8: [u8; 4],
     utf8_len: usize,
     utf8_needed: usize,
@@ -102,7 +105,8 @@ impl CursorTracker {
             sgr: Vec::new(),
             normal_position: None,
             terminal: Terminal::Xterm,
-            sgr_stack: None,
+            sgr_stack: Vec::new(),
+            sgr_stack_certain: false,
             utf8: [0; 4],
             utf8_len: 0,
             utf8_needed: 0,
@@ -121,14 +125,13 @@ impl CursorTracker {
         } else {
             Terminal::Unknown
         };
-        if release.is_some_and(|v| v >= 390) {
-            self.sgr_stack = Some(Vec::new());
-        }
+        self.sgr_stack_certain = release.is_some_and(|v| v >= 390);
         self
     }
 
     // TMUX does not cross SSH, and a custom default-terminal hides tmux from
-    // TERM, so either one identifies a multiplexer. TERM also names Alacritty.
+    // TERM, so either one identifies a multiplexer. TERM also names Alacritty and
+    // kitty.
     pub fn with_multiplexer(mut self, term: &str, in_tmux: bool) -> Self {
         self.terminal = if in_tmux || term.starts_with("tmux") {
             Terminal::Tmux
@@ -136,10 +139,12 @@ impl CursorTracker {
             Terminal::Screen
         } else if term.starts_with("alacritty") {
             Terminal::Alacritty
+        } else if term.starts_with("xterm-kitty") {
+            Terminal::Kitty
         } else {
             return self;
         };
-        self.sgr_stack = None;
+        self.sgr_stack_certain = false;
         self
     }
 
@@ -288,16 +293,17 @@ impl CursorTracker {
     fn advance(&mut self, b: u8) {
         match self.state {
             State::Utf8 => self.continue_utf8(b),
-            State::Payload { osc } => match b {
-                0x1b => self.state = State::PayloadEsc { osc },
-                0x07 if osc => self.state = State::Ground,
+            State::Payload { bel } => match b {
+                0x1b => self.state = State::PayloadEsc { bel },
+                0x07 if bel => self.state = State::Ground,
                 _ => {}
             },
-            State::PayloadEsc { osc } => match b {
+            State::PayloadEsc { bel } => match b {
                 b'\\' => self.state = State::Ground,
+                0x07 if self.terminal == Terminal::Kitty => self.state = State::Ground,
                 // In tmux a doubled ESC is payload, even before a backslash.
                 0x1b if self.terminal != Terminal::Tmux => {}
-                _ => self.state = State::Payload { osc },
+                _ => self.state = State::Payload { bel },
             },
             // CAN/SUB cancel any other sequence. ESC starts a fresh one even inside
             // a control string, so its usual ESC \ terminator also ends in Ground.
@@ -340,7 +346,11 @@ impl CursorTracker {
                 }
                 // ESC k names the window in both multiplexers.
                 b']' | b'P' | b'_' | b'^' | b'k' if self.terminal == Terminal::Screen => {
-                    self.state = State::Payload { osc: b == b']' };
+                    self.state = State::Payload { bel: b == b']' };
+                }
+                // kitty reads any string up to BEL or ESC \, whatever it holds.
+                b']' | b'P' | b'_' | b'^' | b'X' if self.terminal == Terminal::Kitty => {
+                    self.state = State::Payload { bel: true };
                 }
                 b'P' if self.terminal == Terminal::Tmux => self.state = State::DcsHeader,
                 b'k' if self.terminal == Terminal::Tmux => self.state = State::String,
@@ -355,7 +365,7 @@ impl CursorTracker {
                     *self = Self {
                         row: 0,
                         terminal: self.terminal,
-                        sgr_stack: self.sgr_stack.as_ref().map(|_| Vec::new()),
+                        sgr_stack_certain: self.sgr_stack_certain,
                         ..Self::new(self.cols, self.rows)
                     };
                 }
@@ -397,7 +407,7 @@ impl CursorTracker {
             }
             State::Osc if b == 0x07 => self.state = State::Ground,
             State::DcsHeader if (0x40..=0x7e).contains(&b) => {
-                self.state = State::Payload { osc: false };
+                self.state = State::Payload { bel: false };
             }
             State::Osc | State::String | State::DcsHeader => {}
         }
@@ -622,11 +632,11 @@ impl CursorTracker {
     fn finish_csi(&mut self, final_byte: u8) {
         // XTPUSHSGR / XTPOPSGR, including xterm's #p and #q aliases.
         if let Some(selection) = self.csi.strip_suffix(b"#") {
-            let Some(stack) = &mut self.sgr_stack else {
-                return;
-            };
+            if self.multiplexer() || self.terminal == Terminal::Alacritty {
+                return; // These ignore the stack.
+            }
             match final_byte {
-                b'{' | b'p' if stack.len() < 10 => {
+                b'{' | b'p' if self.sgr_stack.len() < 10 => {
                     let attributes = parse_params(selection)
                         .into_iter()
                         .flatten()
@@ -637,14 +647,22 @@ impl CursorTracker {
                             _ => None,
                         })
                         .collect();
-                    stack.push(SavedRendition {
+                    self.sgr_stack.push(SavedRendition {
                         attributes,
                         style: self.sgr.clone(),
                     });
                 }
                 b'}' | b'q' if selection.is_empty() => {
-                    if let Some(saved) = stack.pop() {
-                        if saved.attributes.is_empty() {
+                    if let Some(saved) = self.sgr_stack.pop() {
+                        if !self.sgr_stack_certain {
+                            // The pop may be ignored. As with CSI u, keep only
+                            // what is active either way.
+                            self.sgr.retain(|style| {
+                                saved.style.contains(style)
+                                    || !(saved.attributes.is_empty()
+                                        || saved.attributes.contains(&style.0))
+                            });
+                        } else if saved.attributes.is_empty() {
                             self.sgr = saved.style;
                         } else {
                             self.sgr.retain(|(key, _)| !saved.attributes.contains(key));
