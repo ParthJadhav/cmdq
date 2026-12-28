@@ -3349,3 +3349,32 @@ fn nul_inside_csi_preserves_colors_and_resets() {
     cursor.feed(b"\x1b[3\x002msecond");
     assert_eq!(cursor.shell_style().collect::<Vec<_>>(), [b"\x1b[32m"]);
 }
+
+#[test]
+fn shell_escape_controls_keep_cursor_and_color_in_sync() {
+    let mut cursor = crate::cursor_tracker::CursorTracker::new(80, 10);
+    cursor.feed(b"\x1b[31m\x1b");
+    cursor.feed(b"\x00[0mfirst");
+    assert_eq!(cursor.shell_style().next(), None);
+    assert_eq!(cursor.position(), (5, 9));
+    cursor.feed(b"\x1b\x07[32msecond");
+    assert_eq!(cursor.shell_style().collect::<Vec<_>>(), [b"\x1b[32m"]);
+    assert_eq!(cursor.position(), (11, 9));
+}
+
+#[test]
+fn shell_escape_cancellation_resumes_after_control_strings() {
+    for string in ["\x1b]0;title", "\x1bPdata", "\x1b_hidden"] {
+        for cancel in [0x18, 0x1a] {
+            let mut cursor = crate::cursor_tracker::CursorTracker::new(80, 10);
+            cursor.feed(b"\x1b[31m");
+            cursor.feed(string.as_bytes());
+            cursor.feed(&[cancel]);
+            cursor.feed(b"\x1b[0mfirst");
+            assert_eq!(cursor.shell_style().next(), None);
+            assert_eq!(cursor.position(), (5, 9));
+            cursor.feed(b"\x1b[32msecond");
+            assert_eq!(cursor.shell_style().collect::<Vec<_>>(), [b"\x1b[32m"]);
+        }
+    }
+}

@@ -14,9 +14,7 @@ enum State {
     Esc,
     Csi,
     Osc,
-    OscEsc,
     String,
-    StringEsc,
     Utf8,
 }
 
@@ -125,11 +123,13 @@ impl CursorTracker {
 
     fn step(&mut self, b: u8) {
         match self.state {
-            // Controls execute without becoming CSI parameters. ESC starts
-            // a new sequence and CAN/SUB cancel the unfinished one.
-            State::Csi if matches!(b, 0x18 | 0x1a) => self.state = State::Ground,
-            State::Ground | State::Csi if b < 0x20 || b == 0x7f => match b {
-                0x1b => self.state = State::Esc,
+            State::Utf8 => self.continue_utf8(b),
+            // CAN/SUB cancel any sequence. ESC starts a fresh one even inside
+            // a control string, so its usual ESC \ terminator also ends in Ground.
+            _ if matches!(b, 0x18 | 0x1a) => self.state = State::Ground,
+            _ if b == 0x1b => self.state = State::Esc,
+            // Other controls execute without interrupting ESC or CSI.
+            State::Ground | State::Esc | State::Csi if b < 0x20 || b == 0x7f => match b {
                 b'\r' => self.col = 0,
                 b'\n'..=0x0c => self.linefeed(),
                 0x08 => self.col = self.col.saturating_sub(1),
@@ -170,7 +170,6 @@ impl CursorTracker {
                     self.restore_cursor();
                     self.state = State::Ground;
                 }
-                0x1b => self.state = State::Esc,
                 _ => self.state = State::Ground,
             },
             State::Csi => {
@@ -188,27 +187,8 @@ impl CursorTracker {
                     self.csi.push(b);
                 }
             }
-            State::Osc => match b {
-                0x07 => self.state = State::Ground,
-                0x1b => self.state = State::OscEsc,
-                _ => {}
-            },
-            State::OscEsc => match b {
-                b'\\' => self.state = State::Ground,
-                0x1b => self.state = State::OscEsc,
-                _ => self.state = State::Osc,
-            },
-            State::String => {
-                if b == 0x1b {
-                    self.state = State::StringEsc;
-                }
-            }
-            State::StringEsc => match b {
-                b'\\' => self.state = State::Ground,
-                0x1b => self.state = State::StringEsc,
-                _ => self.state = State::String,
-            },
-            State::Utf8 => self.continue_utf8(b),
+            State::Osc if b == 0x07 => self.state = State::Ground,
+            State::Osc | State::String => {}
         }
     }
 
