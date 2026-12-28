@@ -38,7 +38,7 @@ pub struct CursorTracker {
     sgr: Rendition,
     saved_sgr: Rendition,
     other_saved_sgr: Rendition,
-    alternate: bool,
+    normal_position: Option<(u16, u16)>,
     sgr_stack: Vec<SavedRendition>,
     utf8: [u8; 4],
     utf8_len: usize,
@@ -59,7 +59,7 @@ impl CursorTracker {
             sgr: Vec::new(),
             saved_sgr: Vec::new(),
             other_saved_sgr: Vec::new(),
-            alternate: false,
+            normal_position: None,
             sgr_stack: Vec::new(),
             utf8: [0; 4],
             utf8_len: 0,
@@ -91,18 +91,19 @@ impl CursorTracker {
 
     // Each buffer owns its ESC 7 slot, even when the live style is shared.
     fn set_alt_screen(&mut self, alternate: bool) {
-        if self.alternate != alternate {
-            std::mem::swap(&mut self.saved, &mut self.other_saved);
-            std::mem::swap(&mut self.saved_sgr, &mut self.other_saved_sgr);
-            self.alternate = alternate;
+        if self.normal_position.is_some() == alternate {
+            return;
         }
-    }
-
-    /// Follow rendition changes while a child owns the cursor.
-    pub fn feed_style(&mut self, bytes: &[u8]) {
-        let position = (self.col, self.row, self.saved);
-        self.feed(bytes);
-        (self.col, self.row, self.saved) = position;
+        std::mem::swap(&mut self.saved, &mut self.other_saved);
+        std::mem::swap(&mut self.saved_sgr, &mut self.other_saved_sgr);
+        // Only a buffer switch suspends the shell cursor. Mouse capture
+        // still moves and saves the cursor on the current screen.
+        if alternate {
+            self.normal_position = Some((self.col, self.row));
+        } else if let Some((col, row)) = self.normal_position.take() {
+            self.col = col.min(self.cols);
+            self.row = row.min(self.rows - 1);
+        }
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {

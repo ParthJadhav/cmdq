@@ -1515,6 +1515,28 @@ fn panel_repaint_respects_passthrough_style_reset() {
 }
 
 fn check_repaint_color(prefix: &str, first: &[u8], red: bool) {
+    let repaint = repaint_before_second_write(prefix, first);
+    assert_eq!(
+        repaint
+            .rsplit_once("\x1b[0m")
+            .unwrap()
+            .1
+            .contains("\x1b[31m"),
+        red,
+        "{repaint:?}"
+    );
+}
+
+#[test]
+fn panel_repaint_restores_cursor_saved_during_mouse_capture() {
+    let repaint = repaint_before_second_write(
+        r"[5;1H7[H[?1000h[?1048h[?1000l[?1048l",
+        b"[?1048lfirst",
+    );
+    assert!(repaint.ends_with("[1;6H"), "{repaint:?}");
+}
+
+fn repaint_before_second_write(prefix: &str, first: &[u8]) -> String {
     let h = Harness::spawn_configured("shellcolor", 30, 100, Some(150));
     let mut writer = h.writer();
     let mut output = Vec::new();
@@ -1534,15 +1556,7 @@ fn check_repaint_color(prefix: &str, first: &[u8], red: bool) {
     let end = find_bytes(&output, b"second\x1b[0m").unwrap();
     let repaint = String::from_utf8_lossy(&output[start..end]);
     h.shutdown();
-    assert_eq!(
-        repaint
-            .rsplit_once("\x1b[0m")
-            .unwrap()
-            .1
-            .contains("\x1b[31m"),
-        red,
-        "{repaint:?}"
-    );
+    repaint.into_owned()
 }
 
 #[test]

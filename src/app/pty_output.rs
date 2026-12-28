@@ -153,7 +153,7 @@ impl OutputSniffer {
             )?;
             write_pos = end;
         }
-        screen.write_shell_output(&bytes[write_pos..], !state.auto_passthrough);
+        screen.write_shell_output(&bytes[write_pos..]);
 
         // OSC 133 markers drive cmdq's command lifecycle. Apply them in byte
         // order relative to mode flips in the same PTY read, so
@@ -176,7 +176,7 @@ impl OutputSniffer {
             return Ok(());
         }
         screen.begin_shell_output()?;
-        screen.write_shell_output(&self.pending, !state.auto_passthrough);
+        screen.write_shell_output(&self.pending);
         state.running_output_tail.feed(&self.pending);
         self.pending.clear();
         self.mode.reset();
@@ -196,12 +196,11 @@ fn apply_mode_event(
 ) -> Result<()> {
     use mode_detect::Event;
 
-    let track_cursor = !state.auto_passthrough;
     match kind {
         // Leaving the shell's screen: the panel goes before the child's
         // sequence reaches the terminal.
         Event::AltScreenEnter | Event::MouseCaptureEnable => {
-            screen.write_shell_output(before, track_cursor);
+            screen.write_shell_output(before);
             let status = if kind == Event::AltScreenEnter {
                 state.child.alt_screen = true;
                 "alt-screen detected — keys go to the running app"
@@ -210,11 +209,11 @@ fn apply_mode_event(
                 "mouse tracking detected — keys and clicks go to the running app"
             };
             refresh_auto_passthrough_for_child_modes(state, screen, Some(status))?;
-            screen.write_shell_output(sequence, kind == Event::AltScreenEnter);
+            screen.write_shell_output(sequence);
         }
         Event::AltScreenExit => {
-            screen.write_shell_output(before, false);
-            screen.write_shell_output(sequence, true);
+            screen.write_shell_output(before);
+            screen.write_shell_output(sequence);
             state.child.alt_screen = false;
             refresh_auto_passthrough_for_child_modes(
                 state,
@@ -223,8 +222,8 @@ fn apply_mode_event(
             )?;
         }
         Event::MouseCaptureDisable => {
-            screen.write_shell_output(before, track_cursor);
-            screen.write_shell_output(sequence, track_cursor);
+            screen.write_shell_output(before);
+            screen.write_shell_output(sequence);
             state.child.mouse_capture = false;
             refresh_auto_passthrough_for_child_modes(
                 state,
@@ -236,8 +235,8 @@ fn apply_mode_event(
         | Event::BracketedPasteDisable
         | Event::FocusEventsEnable
         | Event::FocusEventsDisable => {
-            screen.write_shell_output(before, track_cursor);
-            screen.write_shell_output(sequence, track_cursor);
+            screen.write_shell_output(before);
+            screen.write_shell_output(sequence);
             match kind {
                 Event::BracketedPasteEnable => state.child.bracketed_paste = true,
                 Event::BracketedPasteDisable => {

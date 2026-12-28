@@ -243,15 +243,9 @@ impl Screen {
         Ok(())
     }
 
-    /// Write shell output through. The cursor tracker follows it unless a
-    /// full-screen child owns the terminal and its cursor.
-    pub(super) fn write_shell_output(&mut self, bytes: &[u8], track_cursor: bool) {
+    pub(super) fn write_shell_output(&mut self, bytes: &[u8]) {
         let _ = self.out.write_all(bytes);
-        if track_cursor {
-            self.cursor.feed(bytes);
-        } else {
-            self.cursor.feed_style(bytes);
-        }
+        self.cursor.feed(bytes);
     }
 
     /// Apply a terminal resize. `reflowed_panel_rows` is how many rows the
