@@ -1601,10 +1601,14 @@ fn help_releases_clean_rows_when_mouse_capture_starts() {
     let h = Harness::spawn_configured("helpmouse", 30, 100, Some(150));
     let mut writer = h.writer();
     let mut output = Vec::new();
+    // Keep Bash out of prompt input mode until cmdq processes mouse capture.
+    // Otherwise the prompt's termios change can release Help before the printf.
     h.run_after_reserve(
         &mut writer,
         &mut output,
-        r#"while [ ! -f "$HOME/resume" ]; do sleep 0.02; done; printf '\033[41mactive\033[?1000h\033[?1000l\033[0m'"#,
+        r#"while [ ! -f "$HOME/resume" ]; do sleep 0.02; done
+           printf '\033[41mactive\033[?1000h\033[?1000l\033[0m'
+           while [ ! -f "$HOME/finish" ]; do sleep 0.02; done"#,
     );
     let timeout = Duration::from_secs(5);
     writer.write_all(b"\x1bOP").unwrap();
@@ -1614,10 +1618,12 @@ fn help_releases_clean_rows_when_mouse_capture_starts() {
     // Mouse capture closes Help before a normal repaint can reset the color.
     std::fs::write(h.home.path().join("resume"), b"").unwrap();
     assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"\x1b[?1000h")));
+    std::fs::write(h.home.path().join("finish"), b"").unwrap();
     h.shutdown();
     let start = find_bytes(&output, b"\x1b[41mactive").unwrap();
-    let release = &output[start..];
-    let erase = find_bytes(release, b"\x1b[2K").unwrap();
+    let mouse_on = find_bytes(&output, b"\x1b[?1000h").unwrap();
+    let release = &output[start..mouse_on];
+    let erase = find_bytes(release, b"\x1b[2K").expect("Help must clear before mouse capture");
     assert!(
         contains(&release[..erase], b"\x1b[0m") || contains(&release[..erase], b"\x1b[49m"),
         "Help rows erased with the child's red background"
