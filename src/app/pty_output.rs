@@ -203,7 +203,6 @@ fn apply_mode_event(
         Event::AltScreenEnter | Event::MouseCaptureEnable => {
             screen.write_shell_output(before, track_cursor);
             let status = if kind == Event::AltScreenEnter {
-                screen.enter_alt_screen(sequence);
                 state.child.alt_screen = true;
                 "alt-screen detected — keys go to the running app"
             } else {
@@ -211,11 +210,11 @@ fn apply_mode_event(
                 "mouse tracking detected — keys and clicks go to the running app"
             };
             refresh_auto_passthrough_for_child_modes(state, screen, Some(status))?;
-            screen.write_shell_output(sequence, false);
+            screen.write_shell_output(sequence, kind == Event::AltScreenEnter);
         }
         Event::AltScreenExit => {
             screen.write_shell_output(before, false);
-            screen.write_shell_output(sequence, false);
+            screen.write_shell_output(sequence, true);
             state.child.alt_screen = false;
             refresh_auto_passthrough_for_child_modes(
                 state,

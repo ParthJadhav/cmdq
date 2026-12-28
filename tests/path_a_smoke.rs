@@ -1757,3 +1757,25 @@ fn panel_repaint_tracks_alternate_saves_during_1049() {
         );
     }
 }
+
+#[test]
+fn panel_repaint_uses_alternate_exit_mode_for_restore() {
+    for (normal, alternate) in [(31, 0), (0, 31)] {
+        check_repaint_color(
+            &format!(r"\033[{normal}m\033[?1049h\033[{alternate}m\033[?47l"),
+            b"first",
+            alternate == 31,
+        );
+    }
+}
+
+#[test]
+fn panel_repaint_saves_in_private_mode_order() {
+    for (modes, red) in [("1048;47", false), ("47;1048", true)] {
+        check_repaint_color(
+            &format!(r"\033[31m\0337\033[0m\033[?{modes}h\033[?47l\0338"),
+            b"\x1b8first",
+            red,
+        );
+    }
+}

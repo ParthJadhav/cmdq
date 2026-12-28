@@ -75,7 +75,6 @@ pub(super) struct Screen {
     rows: u16,
     restore: SharedRestoreState,
     cursor: CursorTracker,
-    alt_saves_style: bool,
     paint: PaintClock,
     /// Reflowed panel rows a shrink pushed above the viewport; they come
     /// back into view when the terminal grows again.
@@ -92,7 +91,6 @@ impl Screen {
             rows,
             restore,
             cursor: CursorTracker::new(cols, rows),
-            alt_saves_style: false,
             paint: PaintClock::forced(),
             deferred_panel_reflow_rows: None,
         }
@@ -214,6 +212,7 @@ impl Screen {
     ) -> Result<()> {
         if alt_screen {
             write!(self.out, "{ALT_SCREEN_EXIT}")?;
+            self.cursor.feed(ALT_SCREEN_EXIT.as_bytes());
         }
         if mouse_capture {
             write!(self.out, "{MOUSE_TRACKING_OFF}")?;
@@ -228,24 +227,7 @@ impl Screen {
         Ok(())
     }
 
-    pub(super) fn enter_alt_screen(&mut self, sequence: &[u8]) {
-        // Only 1049 saves and restores rendition. Modes 47 and 1047
-        // switch buffers but leave color changes in effect on return.
-        self.alt_saves_style = crate::mode_detect::private_modes(sequence).any(|mode| mode == 1049);
-        if self.alt_saves_style {
-            // 1049 overwrites the normal buffer's ESC 7 slot before switching.
-            self.cursor.save_cursor();
-        }
-    }
-
     pub(super) fn record_alt_screen(&mut self, alt_screen: bool) {
-        self.cursor.set_alt_screen(alt_screen);
-        if !alt_screen && self.alt_saves_style {
-            // The normal buffer's save is active again. ESC 7 in the
-            // alternate buffer updated only that buffer's rendition.
-            self.cursor.restore_cursor();
-            self.alt_saves_style = false;
-        }
         if let Ok(mut restore) = self.restore.lock() {
             restore.alt_screen = alt_screen;
         }

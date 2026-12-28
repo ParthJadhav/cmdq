@@ -32,6 +32,7 @@ pub struct CursorTracker {
     cols: u16,
     rows: u16,
     saved: Option<(u16, u16)>,
+    other_saved: Option<(u16, u16)>,
     state: State,
     csi: Vec<u8>,
     sgr: Rendition,
@@ -52,6 +53,7 @@ impl CursorTracker {
             cols: cols.max(1),
             rows: rows.max(1),
             saved: None,
+            other_saved: None,
             state: State::Ground,
             csi: Vec::new(),
             sgr: Vec::new(),
@@ -88,8 +90,9 @@ impl CursorTracker {
     }
 
     // Each buffer owns its ESC 7 slot, even when the live style is shared.
-    pub fn set_alt_screen(&mut self, alternate: bool) {
+    fn set_alt_screen(&mut self, alternate: bool) {
         if self.alternate != alternate {
+            std::mem::swap(&mut self.saved, &mut self.other_saved);
             std::mem::swap(&mut self.saved_sgr, &mut self.other_saved_sgr);
             self.alternate = alternate;
         }
@@ -281,12 +284,12 @@ impl CursorTracker {
         self.sgr.iter().map(|(_, sequence)| sequence.as_bytes())
     }
 
-    pub(crate) fn save_cursor(&mut self) {
+    fn save_cursor(&mut self) {
         self.saved = Some(self.position());
         self.saved_sgr.clone_from(&self.sgr);
     }
 
-    pub(crate) fn restore_cursor(&mut self) {
+    fn restore_cursor(&mut self) {
         self.sgr.clone_from(&self.saved_sgr);
         if let Some((col, row)) = self.saved {
             self.set_position(col, row);
@@ -412,11 +415,25 @@ impl CursorTracker {
         }
         let params = parse_params(&self.csi);
         match final_byte {
-            b'h' | b'l' if self.csi.starts_with(b"?") && params.contains(&Some(1048)) => {
-                if final_byte == b'h' {
-                    self.save_cursor();
-                } else {
-                    self.restore_cursor();
+            b'h' | b'l' if self.csi.starts_with(b"?") => {
+                // Apply each mode in wire order. 1048 acts on the current
+                // buffer's save slot, and only a 1049 exit restores it.
+                let enable = final_byte == b'h';
+                for mode in params.into_iter().flatten() {
+                    match mode {
+                        47 | 1047 => self.set_alt_screen(enable),
+                        1048 if enable => self.save_cursor(),
+                        1048 => self.restore_cursor(),
+                        1049 if enable => {
+                            self.save_cursor();
+                            self.set_alt_screen(true);
+                        }
+                        1049 => {
+                            self.set_alt_screen(false);
+                            self.restore_cursor();
+                        }
+                        _ => {}
+                    }
                 }
             }
             b'A' => self.row = self.row.saturating_sub(param_or(&params, 0, 1)),
