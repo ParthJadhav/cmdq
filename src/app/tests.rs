@@ -99,6 +99,8 @@ fn make_state() -> AppState {
         pending_quit_at: None,
         pending_clear_at: None,
         last_exit_code: None,
+        queue_predecessor_exit: None,
+        prompt_follows_command_end: false,
         last_esc_at: None,
         activity: None,
         recovery: Vec::new(),
@@ -601,6 +603,61 @@ fn resume_paused_queue_at_prompt_waits_for_edit_to_finish() {
     assert!(state.status.contains("finish or cancel"));
 }
 
+fn resume_conditional_after_pause(exit: i32, editing: bool) -> (AppState, Vec<u8>) {
+    let mut state = make_state();
+    state.command_started_at = Some(Instant::now() - panel_delay());
+    state.queue.push("echo done", true);
+    state.queue_dirty = true;
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let mut writer: Shell = Box::new(VecWriter(buf.clone()));
+    let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    if editing {
+        state.editor.load_for_edit(0, "echo done", true);
+    } else {
+        handle_key(ctrl_x, &mut state, &mut writer);
+        assert!(state.queue.paused);
+    }
+
+    lifecycle::command_ended(&mut state, Some(exit));
+    assert!(!handle_command_end(&mut state, Some(exit), &mut writer));
+    assert!(state.queue.paused);
+    assert_eq!(state.queue.len(), 1);
+    assert!(buf.lock().unwrap().is_empty());
+    if editing {
+        handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut state,
+            &mut writer,
+        );
+        assert!(state.editor.editing_index.is_none());
+    }
+
+    handle_key(ctrl_x, &mut state, &mut writer);
+    assert!(!state.queue.paused);
+    assert!(state.queue.is_empty());
+    assert!(Queue::load_or_default(&state.queue_path).is_empty());
+    (state, buf.lock().unwrap().clone())
+}
+
+#[test]
+fn resume_conditional_after_manual_pause_uses_success() {
+    let (_, output) = resume_conditional_after_pause(0, false);
+    assert_eq!(output, b"echo done\n");
+}
+
+#[test]
+fn resume_conditional_after_edit_pause_uses_success() {
+    let (_, output) = resume_conditional_after_pause(0, true);
+    assert_eq!(output, b"echo done\n");
+}
+
+#[test]
+fn resume_conditional_after_failure_skips_command() {
+    let (state, output) = resume_conditional_after_pause(1, false);
+    assert!(output.is_empty());
+    assert!(state.status.contains("skipped chained item"));
+}
+
 #[test]
 fn resume_paused_queue_at_prompt_does_not_fake_success_for_conditional() {
     let mut state = make_state();
@@ -1091,6 +1148,39 @@ fn newline_paste_at_prompt_optimistically_starts_command_for_fast_followup() {
 
     assert_eq!(&*buf.lock().unwrap(), b"sleep 5\n");
     assert_eq!(s.editor.buffer, "e");
+}
+
+#[test]
+fn resume_after_rejected_line_does_not_reuse_earlier_success() {
+    let mut s = make_state();
+    s.shell_kind = ShellKind::Zsh;
+    let (pty, _io) = ShellPty::spawn("/bin/sh", ShellKind::Sh, 80, 24).unwrap();
+    let mut screen = Screen::new(pty, shared_restore_state(24), 80, 24);
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let mut w: Shell = Box::new(VecWriter(buf.clone()));
+    lifecycle::command_ended(&mut s, Some(0));
+    for code in "echo )".chars().map(KeyCode::Char).chain([KeyCode::Enter]) {
+        handle_key(KeyEvent::new(code, KeyModifiers::NONE), &mut s, &mut w);
+    }
+    assert!(matches!(s.shell_state, ShellState::Running));
+    buf.lock().unwrap().clear();
+    s.command_started_at = Some(Instant::now() - panel_delay());
+    s.queue.push("echo done", true);
+    s.queue_dirty = true;
+    let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    handle_key(ctrl_x, &mut s, &mut w);
+
+    // Zsh reports a prompt without a command-end marker for a syntax error.
+    handle_osc_event(osc133::Event::PromptStart, &mut s, &mut screen, &mut w).unwrap();
+    assert!(s.queue.paused);
+    assert_eq!(s.queue.len(), 1);
+    assert!(buf.lock().unwrap().is_empty());
+
+    handle_key(ctrl_x, &mut s, &mut w);
+    assert!(!s.queue.paused);
+    assert!(s.queue.is_empty());
+    assert!(buf.lock().unwrap().is_empty());
+    assert!(s.status.contains("skipped chained item"));
 }
 
 #[test]
@@ -2813,6 +2903,241 @@ fn skipped_batch_remains_recoverable_after_later_command_dispatches() {
     assert_eq!(s.queue.len(), 2);
     assert!(s.queue.paused);
     assert_eq!(&*buf.lock().unwrap(), b"echo run\n");
+}
+
+/// Ctrl-Q opens a new queue at the prompt, then one conditional command is added.
+fn build_conditional_queue(s: &mut AppState, w: &mut Shell) {
+    let ctrl_q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL);
+    let alt_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT);
+    let typed = "echo done"
+        .chars()
+        .map(|c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    for key in std::iter::once(ctrl_q).chain(typed).chain([alt_s, enter]) {
+        handle_key(key, s, w);
+    }
+    assert_eq!(s.queue.len(), 1);
+    assert!(s.queue.items()[0].conditional);
+}
+
+fn clear_and_restore(s: &mut AppState, w: &mut Shell) {
+    let ctrl_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
+    handle_key(ctrl_k, s, w);
+    handle_key(ctrl_k, s, w);
+    assert!(s.queue.is_empty());
+    handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::ALT), s, w);
+    assert!(s.queue.paused);
+    assert_eq!(s.queue.len(), 1);
+}
+
+fn resume_skips_conditional(s: &mut AppState, w: &mut Shell, buf: &Mutex<Vec<u8>>) {
+    let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    handle_key(ctrl_x, s, w);
+    assert!(s.queue.is_empty());
+    assert_eq!(&*buf.lock().unwrap(), b"");
+    assert!(s.status.contains("skipped chained item"));
+}
+
+#[test]
+fn new_queue_has_no_predecessor_when_skipped_and_restored() {
+    let mut s = make_state();
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let mut w: Shell = Box::new(VecWriter(buf.clone()));
+    lifecycle::command_ended(&mut s, Some(0));
+    handle_command_end(&mut s, Some(0), &mut w);
+    build_conditional_queue(&mut s, &mut w);
+    resume_skips_conditional(&mut s, &mut w, &buf);
+
+    let alt_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::ALT);
+    handle_key(alt_u, &mut s, &mut w);
+    assert!(s.queue.paused);
+    resume_skips_conditional(&mut s, &mut w, &buf);
+}
+
+#[test]
+fn new_queue_has_no_predecessor_when_cleared_and_restored() {
+    let mut s = make_state();
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let mut w: Shell = Box::new(VecWriter(buf.clone()));
+    lifecycle::command_ended(&mut s, Some(0));
+    handle_command_end(&mut s, Some(0), &mut w);
+    build_conditional_queue(&mut s, &mut w);
+    clear_and_restore(&mut s, &mut w);
+    resume_skips_conditional(&mut s, &mut w, &buf);
+}
+
+/// `echo old` waits, paused, behind a command that then succeeds.
+fn pause_behind_successful_command(s: &mut AppState, w: &mut Shell) {
+    s.command_started_at = Some(Instant::now() - panel_delay());
+    s.queue.push("echo old", true);
+    s.queue_dirty = true;
+    handle_key(
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+        s,
+        w,
+    );
+    lifecycle::command_ended(s, Some(0));
+    assert!(!handle_command_end(s, Some(0), w));
+}
+
+#[test]
+fn new_queue_does_not_inherit_the_predecessor_of_a_cleared_one() {
+    let mut s = make_state();
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let mut w: Shell = Box::new(VecWriter(buf.clone()));
+    pause_behind_successful_command(&mut s, &mut w);
+    let ctrl_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
+    handle_key(ctrl_k, &mut s, &mut w);
+    handle_key(ctrl_k, &mut s, &mut w);
+
+    build_conditional_queue(&mut s, &mut w);
+    clear_and_restore(&mut s, &mut w);
+    resume_skips_conditional(&mut s, &mut w, &buf);
+}
+
+/// Pause behind a success, use the shell directly through F2, then resume.
+/// No command-end marker follows the input, as when the shell rejects a line.
+fn resume_after_shell_input(input: impl FnOnce(&mut AppState, &mut Shell)) -> (AppState, Vec<u8>) {
+    let mut s = make_state();
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let mut w: Shell = Box::new(VecWriter(buf.clone()));
+    pause_behind_successful_command(&mut s, &mut w);
+
+    let f2 = KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE);
+    handle_key(f2, &mut s, &mut w);
+    assert!(s.manual_passthrough);
+    input(&mut s, &mut w);
+    handle_key(f2, &mut s, &mut w);
+    assert!(!s.manual_passthrough);
+    assert!(s.queue.paused);
+    assert_eq!(s.queue.len(), 1);
+
+    buf.lock().unwrap().clear();
+    let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    handle_key(ctrl_x, &mut s, &mut w);
+    assert!(s.queue.is_empty());
+    let output = buf.lock().unwrap().clone();
+    (s, output)
+}
+
+#[test]
+fn resume_after_line_typed_in_passthrough_does_not_reuse_earlier_success() {
+    let (s, output) = resume_after_shell_input(|s, w| {
+        for code in "echo )".chars().map(KeyCode::Char).chain([KeyCode::Enter]) {
+            handle_key(KeyEvent::new(code, KeyModifiers::NONE), s, w);
+        }
+    });
+    assert_eq!(output, b"");
+    assert!(s.status.contains("skipped chained item"));
+}
+
+#[test]
+fn resume_after_line_pasted_in_passthrough_does_not_reuse_earlier_success() {
+    let (s, output) = resume_after_shell_input(|s, w| handle_paste("echo )\n".into(), s, w));
+    assert_eq!(output, b"");
+    assert!(s.status.contains("skipped chained item"));
+}
+
+#[test]
+fn resume_after_prompt_without_command_end_does_not_reuse_earlier_success() {
+    use crate::osc133::Event;
+    for (shell, rejected_line) in [
+        (ShellKind::Bash, true),
+        (ShellKind::Bash, false),
+        (ShellKind::Zsh, true),
+        (ShellKind::Zsh, false),
+    ] {
+        let (mut s, mut screen) = bash_state_and_screen();
+        s.shell_kind = shell;
+        s.wait_for_bash_prompt = shell == ShellKind::Bash;
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let mut w: Shell = Box::new(VecWriter(buf.clone()));
+        s.queue.push("echo done", true);
+        s.queue.paused = true;
+        s.queue_dirty = true;
+        // Only Bash also marks the end of its prompt.
+        let prompt = || {
+            let end = (shell == ShellKind::Bash).then_some(Event::PromptEnd);
+            std::iter::once(Event::PromptStart).chain(end)
+        };
+        let finished = [
+            Event::CommandStart,
+            Event::CommandEnd { exit_code: Some(0) },
+        ];
+        send_markers(
+            finished.into_iter().chain(prompt()),
+            &mut s,
+            &mut screen,
+            &mut w,
+        );
+
+        let f2 = KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE);
+        handle_key(f2, &mut s, &mut w);
+        if rejected_line {
+            // Bash and Zsh can both submit a line with Ctrl-O.
+            handle_paste("echo )".into(), &mut s, &mut w);
+            let ctrl_o = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+            handle_key(ctrl_o, &mut s, &mut w);
+            send_markers(prompt(), &mut s, &mut screen, &mut w);
+        }
+        handle_key(f2, &mut s, &mut w);
+        buf.lock().unwrap().clear();
+        let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+        handle_key(ctrl_x, &mut s, &mut w);
+
+        assert!(s.queue.is_empty());
+        let ran = !buf.lock().unwrap().is_empty();
+        assert_eq!(ran, !rejected_line, "{shell:?}");
+    }
+}
+
+#[test]
+fn idle_conditional_draft_follows_the_last_command() {
+    for (exit, expected) in [(0, "echo done\n"), (1, "")] {
+        let mut s = make_state();
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let mut w: Shell = Box::new(VecWriter(buf.clone()));
+        lifecycle::command_ended(&mut s, Some(exit));
+        handle_command_end(&mut s, Some(exit), &mut w);
+
+        let ctrl_q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL);
+        handle_key(ctrl_q, &mut s, &mut w);
+        handle_paste("echo done".into(), &mut s, &mut w);
+        for key in [
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT),
+            ctrl_q,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        ] {
+            handle_key(key, &mut s, &mut w);
+        }
+        assert!(s.queue.is_empty());
+        assert_eq!(String::from_utf8_lossy(&buf.lock().unwrap()), expected);
+    }
+}
+
+#[test]
+fn resume_after_passthrough_without_a_submitted_line_keeps_success() {
+    let (_, output) = resume_after_shell_input(|s, w| {
+        for code in [KeyCode::Char('l'), KeyCode::Backspace] {
+            handle_key(KeyEvent::new(code, KeyModifiers::NONE), s, w);
+        }
+    });
+    assert_eq!(output, b"echo old\n");
+}
+
+#[test]
+fn paused_queue_keeps_its_predecessor_when_cleared_and_restored() {
+    let mut s = make_state();
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let mut w: Shell = Box::new(VecWriter(buf.clone()));
+    pause_behind_successful_command(&mut s, &mut w);
+    clear_and_restore(&mut s, &mut w);
+    handle_key(
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+        &mut s,
+        &mut w,
+    );
+    assert_eq!(&*buf.lock().unwrap(), b"echo old\n");
 }
 
 #[test]

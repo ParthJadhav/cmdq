@@ -50,7 +50,7 @@ pub(super) fn toggle_queue_pause(state: &mut AppState, shell: &mut ShellInput<'_
     }
     state.set_status_as(StatusKind::Routine, "queue resumed");
     if was_paused && matches!(state.shell_state, ShellState::AtPrompt) && !state.queue.is_empty() {
-        dispatch_next_eligible(state, None, shell);
+        dispatch_next_eligible(state, state.queue_predecessor_exit, shell);
     }
 }
 

@@ -143,6 +143,12 @@ struct AppState {
     /// Exit status of the most recently finished command; lets a chained
     /// draft submitted at the prompt honour the real previous result.
     last_exit_code: Option<i32>,
+    /// Exit status of the command the current queue waited for, used when a
+    /// paused queue resumes. `None` when there is no such command, or when
+    /// the shell has since read a line without reporting its result.
+    queue_predecessor_exit: Option<i32>,
+    /// The shell reported a command end and has not started a prompt since.
+    prompt_follows_command_end: bool,
     last_esc_at: Option<Instant>,
     /// Persistent outcome, separate from transient confirmations.
     activity: Option<String>,
@@ -467,6 +473,8 @@ pub fn run_with_config_exit_status(cfg: AppConfig, config: Config) -> Result<u32
         pending_quit_at: None,
         pending_clear_at: None,
         last_exit_code: None,
+        queue_predecessor_exit: None,
+        prompt_follows_command_end: false,
         last_esc_at: None,
         activity: None,
         recovery: Vec::new(),
