@@ -1653,3 +1653,20 @@ fn confirmed_quit_resets_background_after_hiding_panel() {
         "{tail:?}"
     );
 }
+
+#[test]
+fn panel_repaint_respects_controls_inside_sgr() {
+    check_repaint_color(r"\033[31m\033[0\007m", b"\x1b[0\x07mfirst", false);
+    check_repaint_color(r"\033[3\0071m", b"\x1b[3\x071mfirst", true);
+}
+
+#[test]
+fn panel_repaint_distinguishes_alternate_screen_styles() {
+    for mode in [47, 1047, 1049] {
+        check_repaint_color(
+            &format!(r"\033[31m\033[?{mode}h\033[0m\033[?{mode}l"),
+            b"first",
+            mode == 1049,
+        );
+    }
+}

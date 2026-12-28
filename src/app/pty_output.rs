@@ -204,6 +204,7 @@ fn apply_mode_event(
         Event::AltScreenEnter | Event::MouseCaptureEnable => {
             screen.write_shell_output(before, track_cursor);
             let status = if kind == Event::AltScreenEnter {
+                screen.enter_alt_screen(sequence);
                 state.child.alt_screen = true;
                 "alt-screen detected — keys go to the running app"
             } else {

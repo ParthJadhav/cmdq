@@ -125,15 +125,21 @@ impl CursorTracker {
 
     fn step(&mut self, b: u8) {
         match self.state {
-            State::Ground => match b {
+            // Controls execute without becoming CSI parameters. ESC starts
+            // a new sequence and CAN/SUB cancel the unfinished one.
+            State::Csi if matches!(b, 0x18 | 0x1a) => self.state = State::Ground,
+            State::Ground | State::Csi if b < 0x20 || b == 0x7f => match b {
                 0x1b => self.state = State::Esc,
                 b'\r' => self.col = 0,
-                b'\n' => self.linefeed(),
+                b'\n'..=0x0c => self.linefeed(),
                 0x08 => self.col = self.col.saturating_sub(1),
                 b'\t' => {
                     let next = ((self.col / 8) + 1).saturating_mul(8);
                     self.col = next.min(self.cols.saturating_sub(1));
                 }
+                _ => {}
+            },
+            State::Ground => match b {
                 0x20..=0x7e => self.printable_width(1),
                 0xc2..=0xf4 => self.start_utf8(b),
                 _ => {}
@@ -167,7 +173,6 @@ impl CursorTracker {
                 0x1b => self.state = State::Esc,
                 _ => self.state = State::Ground,
             },
-            State::Csi if matches!(b, 0x00 | 0x7f) => {} // NUL and DEL are ignored.
             State::Csi => {
                 if (0x40..=0x7e).contains(&b) {
                     if self.csi.len() <= MAX_CSI_BYTES {

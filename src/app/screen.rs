@@ -75,7 +75,7 @@ pub(super) struct Screen {
     rows: u16,
     restore: SharedRestoreState,
     cursor: CursorTracker,
-    alt_screen: bool,
+    alt_saves_style: bool,
     paint: PaintClock,
     /// Reflowed panel rows a shrink pushed above the viewport; they come
     /// back into view when the terminal grows again.
@@ -92,7 +92,7 @@ impl Screen {
             rows,
             restore,
             cursor: CursorTracker::new(cols, rows),
-            alt_screen: false,
+            alt_saves_style: false,
             paint: PaintClock::forced(),
             deferred_panel_reflow_rows: None,
         }
@@ -228,8 +228,18 @@ impl Screen {
         Ok(())
     }
 
+    pub(super) fn enter_alt_screen(&mut self, sequence: &[u8]) {
+        // Only 1049 saves and restores rendition. Modes 47 and 1047
+        // switch buffers but leave color changes in effect on return.
+        self.alt_saves_style = sequence
+            .split(|b| !b.is_ascii_digit())
+            .any(|param| param == b"1049");
+    }
+
     pub(super) fn record_alt_screen(&mut self, alt_screen: bool) {
-        self.alt_screen = alt_screen;
+        if !alt_screen {
+            self.alt_saves_style = false;
+        }
         if let Ok(mut restore) = self.restore.lock() {
             restore.alt_screen = alt_screen;
         }
@@ -251,7 +261,7 @@ impl Screen {
         let _ = self.out.write_all(bytes);
         if track_cursor {
             self.cursor.feed(bytes);
-        } else if !self.alt_screen {
+        } else if !self.alt_saves_style {
             self.cursor.feed_style(bytes);
         }
     }
