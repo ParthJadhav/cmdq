@@ -10,11 +10,17 @@ mod common;
 
 use std::io::{Read, Write};
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 const SHELL_INTEGRATION_BASH: &str = include_str!("../shell/integration.bash");
+
+/// macOS can fail `openpty` with error -6 when two processes claim the same
+/// new terminal. Every test opens one here and another inside cmdq, so only
+/// one test at a time may do so.
+static OPENING_PTYS: Mutex<()> = Mutex::new(());
 
 fn cmdq_binary_path() -> std::path::PathBuf {
     common::cmdq_binary().into()
@@ -62,6 +68,7 @@ impl Harness {
         )
         .unwrap();
 
+        let opening = OPENING_PTYS.lock().unwrap_or_else(PoisonError::into_inner);
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows,
@@ -91,11 +98,14 @@ impl Harness {
         let child = pair.slave.spawn_command(cmd).unwrap();
         drop(pair.slave);
 
-        let reader = pair.master.try_clone_reader().unwrap();
+        let mut reader = pair.master.try_clone_reader().unwrap();
         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let mut buf = [0u8; 4096];
+        // cmdq prints nothing until the shell's PTY is open.
+        let n = reader.read(&mut buf).unwrap_or(0);
+        drop(opening);
+        tx.send(buf[..n].to_vec()).unwrap();
         std::thread::spawn(move || {
-            let mut reader = reader;
-            let mut buf = [0u8; 4096];
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
                     break;
