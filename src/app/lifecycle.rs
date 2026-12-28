@@ -189,6 +189,8 @@ pub(super) fn refresh_auto_passthrough_for_child_modes(
 
 pub(super) fn mark_command_started(state: &mut AppState) {
     state.shell_state = ShellState::Running;
+    // A rejected line can return to the prompt without a command-end marker.
+    state.last_exit_code = None;
     let now = Instant::now();
     state.command_started_at = Some(now);
     state.command_tty_check_after = Some(now + TTY_CHECK_SETTLE_DELAY);

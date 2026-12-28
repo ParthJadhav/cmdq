@@ -1149,6 +1149,39 @@ fn newline_paste_at_prompt_optimistically_starts_command_for_fast_followup() {
 }
 
 #[test]
+fn resume_after_rejected_line_does_not_reuse_earlier_success() {
+    let mut s = make_state();
+    s.shell_kind = ShellKind::Zsh;
+    let (pty, _io) = ShellPty::spawn("/bin/sh", ShellKind::Sh, 80, 24).unwrap();
+    let mut screen = Screen::new(pty, shared_restore_state(24), 80, 24);
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let mut w: Shell = Box::new(VecWriter(buf.clone()));
+    lifecycle::command_ended(&mut s, Some(0));
+    for code in "echo )".chars().map(KeyCode::Char).chain([KeyCode::Enter]) {
+        handle_key(KeyEvent::new(code, KeyModifiers::NONE), &mut s, &mut w);
+    }
+    assert!(matches!(s.shell_state, ShellState::Running));
+    buf.lock().unwrap().clear();
+    s.command_started_at = Some(Instant::now() - panel_delay());
+    s.queue.push("echo done", true);
+    s.queue_dirty = true;
+    let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    handle_key(ctrl_x, &mut s, &mut w);
+
+    // Zsh reports a prompt without a command-end marker for a syntax error.
+    handle_osc_event(osc133::Event::PromptStart, &mut s, &mut screen, &mut w).unwrap();
+    assert!(s.queue.paused);
+    assert_eq!(s.queue.len(), 1);
+    assert!(buf.lock().unwrap().is_empty());
+
+    handle_key(ctrl_x, &mut s, &mut w);
+    assert!(!s.queue.paused);
+    assert!(s.queue.is_empty());
+    assert!(buf.lock().unwrap().is_empty());
+    assert!(s.status.contains("skipped chained item"));
+}
+
+#[test]
 fn prompt_after_a_rejected_line_forgets_the_assumed_command() {
     let mut s = make_state();
     s.shell_kind = ShellKind::Zsh;
