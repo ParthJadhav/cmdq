@@ -494,6 +494,20 @@ impl CursorTracker {
                 self.col = param_or(&params, 1, 1).min(self.cols) - 1;
             }
             b'd' => self.row = param_or(&params, 0, 1).min(self.rows) - 1,
+            // DECSTBM homes the cursor even when restoring the full screen.
+            // Private mode restores (CSI ? ... r) share the final byte.
+            b'r' if params.len() <= 2
+                && self.csi.iter().all(|b| b.is_ascii_digit() || *b == b';') =>
+            {
+                let top = param_or(&params, 0, 1);
+                let bottom = match params.get(1) {
+                    Some(Some(n)) if *n != 0 => *n,
+                    _ => self.rows,
+                };
+                if top < bottom && bottom <= self.rows {
+                    self.set_position(0, 0);
+                }
+            }
             // Assume position-only CSI saves unless the terminal is known.
             b's' if self.csi.is_empty() && !self.csi_saves_rendition => {
                 self.saved = Some(self.position());

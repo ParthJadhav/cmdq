@@ -1573,6 +1573,24 @@ fn panel_repaint_ignores_charset_designation_during_mouse_capture() {
 }
 
 #[test]
+fn panel_repaint_homes_after_scroll_region_change_during_mouse_capture() {
+    for region in [r"\033[1;30r", r"\033[r", r"\033[2;20r"] {
+        let repaint = repaint_before_second_write(
+            &format!(r"\033[H\033[?1000h\033[5;4H{region}\033[?1000l"),
+            b"first",
+        );
+        assert!(repaint.ends_with("\x1b[1;6H"), "{region}: {repaint:?}");
+    }
+
+    // A reversed region and a private mode restore must leave the cursor alone.
+    let repaint = repaint_before_second_write(
+        r"\033[H\033[?1000h\033[5;4H\033[9;2r\033[?1r\033[?1000l",
+        b"first",
+    );
+    assert!(repaint.ends_with("\x1b[5;9H"), "{repaint:?}");
+}
+
+#[test]
 fn panel_repaint_restores_cursor_saved_during_mouse_capture() {
     let repaint = repaint_before_second_write(
         r"\033[5;1H\0337\033[H\033[?1000h\033[3;4H\033[?1048h\033[7;2H\033[?1000l\033[?1048l",
