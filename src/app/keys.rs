@@ -336,6 +336,11 @@ pub(super) fn handle_key(
                     state.queue.set_origin_cwd(cwd);
                 }
                 state.forget_resume_cwd_warning();
+                if state.force_queue && matches!(state.shell_state, ShellState::AtPrompt) {
+                    // A new queue does not follow the last command, even if
+                    // an earlier queue that was cleared did.
+                    state.last_exit_code = None;
+                }
             }
             state.queue.push_with_origin(&command, conditional, origin);
             state.queue_dirty = true;

@@ -2903,58 +2903,109 @@ fn skipped_batch_remains_recoverable_after_later_command_dispatches() {
     assert_eq!(&*buf.lock().unwrap(), b"echo run\n");
 }
 
-#[test]
-fn ctrl_x_starts_built_queue_without_reusing_previous_success() {
-    let mut state = make_state();
-    lifecycle::command_ended(&mut state, Some(0));
-    state.force_queue = true;
-    state.queue.push("echo unrelated", true);
-    state.queue_dirty = true;
-    let buf = Arc::new(Mutex::new(Vec::new()));
-    let mut writer: Shell = Box::new(VecWriter(buf.clone()));
+/// Ctrl-Q opens a new queue at the prompt, then one conditional command is added.
+fn build_conditional_queue(s: &mut AppState, w: &mut Shell) {
+    let ctrl_q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL);
+    let alt_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT);
+    let typed = "echo done"
+        .chars()
+        .map(|c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    for key in std::iter::once(ctrl_q).chain(typed).chain([alt_s, enter]) {
+        handle_key(key, s, w);
+    }
+    assert_eq!(s.queue.len(), 1);
+    assert!(s.queue.items()[0].conditional);
+}
 
-    handle_key(
-        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
-        &mut state,
-        &mut writer,
-    );
+fn clear_and_restore(s: &mut AppState, w: &mut Shell) {
+    let ctrl_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
+    handle_key(ctrl_k, s, w);
+    handle_key(ctrl_k, s, w);
+    assert!(s.queue.is_empty());
+    handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::ALT), s, w);
+    assert!(s.queue.paused);
+    assert_eq!(s.queue.len(), 1);
+}
 
-    assert!(state.queue.is_empty());
-    assert!(buf.lock().unwrap().is_empty());
-    assert!(state.status.contains("skipped chained item"));
+fn resume_skips_conditional(s: &mut AppState, w: &mut Shell, buf: &Mutex<Vec<u8>>) {
+    let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    handle_key(ctrl_x, s, w);
+    assert!(s.queue.is_empty());
+    assert_eq!(&*buf.lock().unwrap(), b"");
+    assert!(s.status.contains("skipped chained item"));
 }
 
 #[test]
-fn restoring_skipped_conditional_keeps_unknown_predecessor() {
+fn new_queue_has_no_predecessor_when_skipped_and_restored() {
     let mut s = make_state();
     let buf = Arc::new(Mutex::new(Vec::new()));
     let mut w: Shell = Box::new(VecWriter(buf.clone()));
     lifecycle::command_ended(&mut s, Some(0));
-    handle_key(
-        KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL),
-        &mut s,
-        &mut w,
-    );
-    s.queue.push("echo done", true);
-    s.queue_dirty = true;
-    let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
-    handle_key(ctrl_x, &mut s, &mut w);
-    assert!(s.queue.is_empty());
-    assert!(buf.lock().unwrap().is_empty());
-    assert!(s.status.contains("skipped chained item"));
+    handle_command_end(&mut s, Some(0), &mut w);
+    build_conditional_queue(&mut s, &mut w);
+    resume_skips_conditional(&mut s, &mut w, &buf);
 
+    let alt_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::ALT);
+    handle_key(alt_u, &mut s, &mut w);
+    assert!(s.queue.paused);
+    resume_skips_conditional(&mut s, &mut w, &buf);
+}
+
+#[test]
+fn new_queue_has_no_predecessor_when_cleared_and_restored() {
+    let mut s = make_state();
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let mut w: Shell = Box::new(VecWriter(buf.clone()));
+    lifecycle::command_ended(&mut s, Some(0));
+    handle_command_end(&mut s, Some(0), &mut w);
+    build_conditional_queue(&mut s, &mut w);
+    clear_and_restore(&mut s, &mut w);
+    resume_skips_conditional(&mut s, &mut w, &buf);
+}
+
+/// `echo old` waits, paused, behind a command that then succeeds.
+fn pause_behind_successful_command(s: &mut AppState, w: &mut Shell) {
+    s.command_started_at = Some(Instant::now() - panel_delay());
+    s.queue.push("echo old", true);
+    s.queue_dirty = true;
     handle_key(
-        KeyEvent::new(KeyCode::Char('u'), KeyModifiers::ALT),
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+        s,
+        w,
+    );
+    lifecycle::command_ended(s, Some(0));
+    assert!(!handle_command_end(s, Some(0), w));
+}
+
+#[test]
+fn new_queue_does_not_inherit_the_predecessor_of_a_cleared_one() {
+    let mut s = make_state();
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let mut w: Shell = Box::new(VecWriter(buf.clone()));
+    pause_behind_successful_command(&mut s, &mut w);
+    let ctrl_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
+    handle_key(ctrl_k, &mut s, &mut w);
+    handle_key(ctrl_k, &mut s, &mut w);
+
+    build_conditional_queue(&mut s, &mut w);
+    clear_and_restore(&mut s, &mut w);
+    resume_skips_conditional(&mut s, &mut w, &buf);
+}
+
+#[test]
+fn paused_queue_keeps_its_predecessor_when_cleared_and_restored() {
+    let mut s = make_state();
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let mut w: Shell = Box::new(VecWriter(buf.clone()));
+    pause_behind_successful_command(&mut s, &mut w);
+    clear_and_restore(&mut s, &mut w);
+    handle_key(
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
         &mut s,
         &mut w,
     );
-    assert!(s.queue.paused);
-    assert_eq!(s.queue.len(), 1);
-    assert!(s.queue.items()[0].conditional);
-    handle_key(ctrl_x, &mut s, &mut w);
-    assert!(buf.lock().unwrap().is_empty());
-    assert!(s.queue.is_empty());
-    assert!(s.status.contains("skipped chained item"));
+    assert_eq!(&*buf.lock().unwrap(), b"echo old\n");
 }
 
 #[test]

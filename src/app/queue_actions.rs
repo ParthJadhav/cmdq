@@ -37,10 +37,6 @@ pub(super) fn toggle_queue_pause(state: &mut AppState, shell: &mut ShellInput<'_
         }
         state.forget_resume_cwd_warning();
     }
-    if starting_queue && !state.queue.paused {
-        // A new queue has no predecessor, even if Alt-U restores a skipped item.
-        state.last_exit_code = None;
-    }
     state.queue.paused = !was_paused;
     if starting_queue {
         state.force_queue = false;

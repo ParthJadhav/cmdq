@@ -228,6 +228,11 @@ pub(super) fn handle_command_end(
         .last_sigint_at
         .is_some_and(|t| t.elapsed() <= SIGINT_AUTO_PAUSE_WINDOW);
     state.last_sigint_at = None;
+    if state.queue.is_empty() && !state.draft_pending() {
+        // Nothing was waiting for this command, so a queue built or restored
+        // later must not treat it as its predecessor.
+        state.last_exit_code = None;
+    }
 
     if (recent_sigint || exit_code == Some(SIGINT_EXIT_CODE)) && !state.queue.is_empty() {
         state.queue.paused = true;

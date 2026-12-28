@@ -140,8 +140,8 @@ struct AppState {
     child_input_active: bool,
     pending_quit_at: Option<Instant>,
     pending_clear_at: Option<Instant>,
-    /// Exit status of the most recently finished command; lets a chained
-    /// draft submitted at the prompt honour the real previous result.
+    /// Exit status of the last command, if a queue or draft was waiting for
+    /// it; lets a resumed queue or a chained draft honour the real result.
     last_exit_code: Option<i32>,
     last_esc_at: Option<Instant>,
     /// Persistent outcome, separate from transient confirmations.
