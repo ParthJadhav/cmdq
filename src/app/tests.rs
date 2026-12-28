@@ -2993,6 +2993,59 @@ fn new_queue_does_not_inherit_the_predecessor_of_a_cleared_one() {
     resume_skips_conditional(&mut s, &mut w, &buf);
 }
 
+/// Pause behind a success, use the shell directly through F2, then resume.
+/// No command-end marker follows the input, as when the shell rejects a line.
+fn resume_after_shell_input(input: impl FnOnce(&mut AppState, &mut Shell)) -> (AppState, Vec<u8>) {
+    let mut s = make_state();
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let mut w: Shell = Box::new(VecWriter(buf.clone()));
+    pause_behind_successful_command(&mut s, &mut w);
+
+    let f2 = KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE);
+    handle_key(f2, &mut s, &mut w);
+    assert!(s.manual_passthrough);
+    input(&mut s, &mut w);
+    handle_key(f2, &mut s, &mut w);
+    assert!(!s.manual_passthrough);
+    assert!(s.queue.paused);
+    assert_eq!(s.queue.len(), 1);
+
+    buf.lock().unwrap().clear();
+    let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    handle_key(ctrl_x, &mut s, &mut w);
+    assert!(s.queue.is_empty());
+    let output = buf.lock().unwrap().clone();
+    (s, output)
+}
+
+#[test]
+fn resume_after_line_typed_in_passthrough_does_not_reuse_earlier_success() {
+    let (s, output) = resume_after_shell_input(|s, w| {
+        for code in "echo )".chars().map(KeyCode::Char).chain([KeyCode::Enter]) {
+            handle_key(KeyEvent::new(code, KeyModifiers::NONE), s, w);
+        }
+    });
+    assert_eq!(output, b"");
+    assert!(s.status.contains("skipped chained item"));
+}
+
+#[test]
+fn resume_after_line_pasted_in_passthrough_does_not_reuse_earlier_success() {
+    let (s, output) = resume_after_shell_input(|s, w| handle_paste("echo )\n".into(), s, w));
+    assert_eq!(output, b"");
+    assert!(s.status.contains("skipped chained item"));
+}
+
+#[test]
+fn resume_after_passthrough_without_a_submitted_line_keeps_success() {
+    let (_, output) = resume_after_shell_input(|s, w| {
+        for code in [KeyCode::Char('l'), KeyCode::Backspace] {
+            handle_key(KeyEvent::new(code, KeyModifiers::NONE), s, w);
+        }
+    });
+    assert_eq!(output, b"echo old\n");
+}
+
 #[test]
 fn paused_queue_keeps_its_predecessor_when_cleared_and_restored() {
     let mut s = make_state();

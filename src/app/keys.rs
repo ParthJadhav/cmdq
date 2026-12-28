@@ -281,6 +281,9 @@ pub(super) fn handle_key(
         if !bytes.is_empty() {
             shell.send(&bytes);
         }
+        if key.code == KeyCode::Enter || has_line_break(&bytes) {
+            forget_exit_code_at_prompt(state);
+        }
         if (was_child_input || was_any_key_prompt)
             && (matches!(key.code, KeyCode::Enter)
                 || bytes.contains(&ETX)
@@ -492,6 +495,9 @@ pub(super) fn handle_paste(text: String, state: &mut AppState, shell: &mut Shell
             shell.send(&[b"\x1b[200~", text.as_bytes(), b"\x1b[201~"].concat());
         } else {
             shell.send(text.as_bytes());
+            if has_line_break(text.as_bytes()) {
+                forget_exit_code_at_prompt(state);
+            }
         }
         if state.child_input_active && (text.contains('\n') || text.contains('\r')) {
             state.child_input_active = false;
@@ -510,6 +516,19 @@ pub(super) fn handle_paste(text: String, state: &mut AppState, shell: &mut Shell
     // the panel renders newlines as markers instead of printing them literally.
     let normalized = normalize_queue_paste(&text);
     state.editor.insert_str(&normalized);
+}
+
+fn has_line_break(bytes: &[u8]) -> bool {
+    bytes.iter().any(|b| matches!(b, b'\r' | b'\n'))
+}
+
+/// A line submitted at the prompt becomes the queue's predecessor. The shell
+/// reports nothing for a line it rejects, so its status stays unknown until a
+/// command-end marker arrives.
+fn forget_exit_code_at_prompt(state: &mut AppState) {
+    if state.shell_state == ShellState::AtPrompt {
+        state.last_exit_code = None;
+    }
 }
 
 fn normalize_queue_paste(text: &str) -> String {
