@@ -39,7 +39,7 @@ pub struct CursorTracker {
     saved_sgr: Rendition,
     other_saved_sgr: Rendition,
     normal_position: Option<(u16, u16)>,
-    sgr_stack: Vec<SavedRendition>,
+    sgr_stack: Option<Vec<SavedRendition>>,
     utf8: [u8; 4],
     utf8_len: usize,
     utf8_needed: usize,
@@ -60,11 +60,25 @@ impl CursorTracker {
             saved_sgr: Vec::new(),
             other_saved_sgr: Vec::new(),
             normal_position: None,
-            sgr_stack: Vec::new(),
+            sgr_stack: None,
             utf8: [0; 4],
             utf8_len: 0,
             utf8_needed: 0,
         }
+    }
+
+    // TERM=xterm-256color is also used by terminals that ignore XTPUSHSGR.
+    // Only assume support for a conservative range of actual xterm releases.
+    pub fn with_xterm_version(mut self, version: &str) -> Self {
+        if version
+            .strip_prefix("XTerm(")
+            .and_then(|v| v.strip_suffix(')'))
+            .and_then(|v| v.parse::<u16>().ok())
+            .is_some_and(|v| v >= 390)
+        {
+            self.sgr_stack = Some(Vec::new());
+        }
+        self
     }
 
     pub fn set_size(&mut self, cols: u16, rows: u16) {
@@ -184,6 +198,7 @@ impl CursorTracker {
                     // RIS homes the cursor, unlike startup on the last shell row.
                     *self = Self {
                         row: 0,
+                        sgr_stack: self.sgr_stack.as_ref().map(|_| Vec::new()),
                         ..Self::new(self.cols, self.rows)
                     };
                 }
@@ -368,8 +383,11 @@ impl CursorTracker {
     fn finish_csi(&mut self, final_byte: u8) {
         // XTPUSHSGR / XTPOPSGR, including xterm's #p and #q aliases.
         if let Some(selection) = self.csi.strip_suffix(b"#") {
+            let Some(stack) = &mut self.sgr_stack else {
+                return;
+            };
             match final_byte {
-                b'{' | b'p' if self.sgr_stack.len() < 10 => {
+                b'{' | b'p' if stack.len() < 10 => {
                     let attributes = parse_params(selection)
                         .into_iter()
                         .flatten()
@@ -380,13 +398,13 @@ impl CursorTracker {
                             _ => None,
                         })
                         .collect();
-                    self.sgr_stack.push(SavedRendition {
+                    stack.push(SavedRendition {
                         attributes,
                         style: self.sgr.clone(),
                     });
                 }
                 b'}' | b'q' if selection.is_empty() => {
-                    if let Some(saved) = self.sgr_stack.pop() {
+                    if let Some(saved) = stack.pop() {
                         if saved.attributes.is_empty() {
                             self.sgr = saved.style;
                         } else {

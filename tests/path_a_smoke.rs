@@ -40,6 +40,16 @@ impl Harness {
     }
 
     fn spawn_configured(suffix: &str, rows: u16, cols: u16, delay_ms: Option<u64>) -> Self {
+        Self::spawn_terminal(suffix, rows, cols, delay_ms, "")
+    }
+
+    fn spawn_terminal(
+        suffix: &str,
+        rows: u16,
+        cols: u16,
+        delay_ms: Option<u64>,
+        version: &str,
+    ) -> Self {
         let bin = cmdq_binary_path();
         let home = tempfile::Builder::new().prefix(suffix).tempdir().unwrap();
         let tmp = home.path();
@@ -65,6 +75,7 @@ impl Harness {
         cmd.arg("--shell");
         cmd.arg("/bin/bash");
         cmd.env("TERM", "xterm-256color");
+        cmd.env("XTERM_VERSION", version);
         cmd.env("HOME", tmp);
         if let Some(delay) = delay_ms {
             cmd.env("CMDQ_PANEL_DELAY_MS", delay.to_string());
@@ -1515,7 +1526,11 @@ fn panel_repaint_respects_passthrough_style_reset() {
 }
 
 fn check_repaint_color(prefix: &str, first: &[u8], red: bool) {
-    let repaint = repaint_before_second_write(prefix, first);
+    check_terminal_color(prefix, first, red, "");
+}
+
+fn check_terminal_color(prefix: &str, first: &[u8], red: bool, version: &str) {
+    let repaint = terminal_repaint(prefix, first, version);
     assert_eq!(
         repaint
             .rsplit_once("\x1b[0m")
@@ -1530,14 +1545,18 @@ fn check_repaint_color(prefix: &str, first: &[u8], red: bool) {
 #[test]
 fn panel_repaint_restores_cursor_saved_during_mouse_capture() {
     let repaint = repaint_before_second_write(
-        r"[5;1H7[H[?1000h[?1048h[?1000l[?1048l",
-        b"[?1048lfirst",
+        r"\033[5;1H\0337\033[H\033[?1000h\033[3;4H\033[?1048h\033[7;2H\033[?1000l\033[?1048l",
+        b"\x1b[?1048lfirst",
     );
-    assert!(repaint.ends_with("[1;6H"), "{repaint:?}");
+    assert!(repaint.ends_with("\x1b[3;9H"), "{repaint:?}");
 }
 
 fn repaint_before_second_write(prefix: &str, first: &[u8]) -> String {
-    let h = Harness::spawn_configured("shellcolor", 30, 100, Some(150));
+    terminal_repaint(prefix, first, "")
+}
+
+fn terminal_repaint(prefix: &str, first: &[u8], version: &str) -> String {
+    let h = Harness::spawn_terminal("shellcolor", 30, 100, Some(150), version);
     let mut writer = h.writer();
     let mut output = Vec::new();
     h.run_after_reserve(
@@ -1693,8 +1712,24 @@ fn panel_repaint_distinguishes_alternate_screen_styles() {
 
 #[test]
 fn panel_repaint_respects_popped_rendition() {
-    check_repaint_color(r"\033[#{\033[31m\033[#}", b"\x1b[#}first", false);
-    check_repaint_color(r"\033[31m\033[#{\033[0m\033[#}", b"\x1b[#}first", true);
+    check_terminal_color(
+        r"\033[#{\033[31m\033[#}",
+        b"\x1b[#}first",
+        false,
+        "XTerm(390)",
+    );
+    check_terminal_color(
+        r"\033[31m\033[#{\033[0m\033[#}",
+        b"\x1b[#}first",
+        true,
+        "XTerm(390)",
+    );
+}
+
+#[test]
+fn panel_repaint_ignores_optional_stack_on_unknown_terminals() {
+    check_repaint_color(r"\033[31m\033[#{\033[0m\033[#}", b"\x1b[#}first", false);
+    check_repaint_color(r"\033[#{\033[31m\033[#}", b"\x1b[#}first", true);
 }
 
 #[test]

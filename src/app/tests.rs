@@ -3381,7 +3381,8 @@ fn shell_escape_cancellation_resumes_after_control_strings() {
 
 #[test]
 fn nested_rendition_pops_restore_only_selected_colors() {
-    let mut cursor = crate::cursor_tracker::CursorTracker::new(80, 10);
+    let mut cursor =
+        crate::cursor_tracker::CursorTracker::new(80, 10).with_xterm_version("XTerm(390)");
     cursor.feed(b"\x1b[31;44m\x1b[30#");
     cursor.feed(b"{\x1b[32;45m\x1b[#p\x1b[0m\x1b[#q");
     assert_eq!(
@@ -3408,7 +3409,8 @@ fn selective_pop_keeps_cancelled_attributes_off() {
         (9, 29),
         (21, 24),
     ] {
-        let mut cursor = crate::cursor_tracker::CursorTracker::new(80, 10);
+        let mut cursor =
+            crate::cursor_tracker::CursorTracker::new(80, 10).with_xterm_version("XTerm(390)");
         cursor.feed(
             format!("\x1b[{attribute};{reset}m\x1b[{attribute}#{{\x1b[0m\x1b[#}}first").as_bytes(),
         );

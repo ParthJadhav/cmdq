@@ -83,6 +83,13 @@ pub(super) struct Screen {
 
 impl Screen {
     pub(super) fn new(pty: ShellPty, restore: SharedRestoreState, cols: u16, rows: u16) -> Self {
+        let mut cursor = CursorTracker::new(cols, rows);
+        // Multiplexers may inherit the outer terminal's XTERM_VERSION.
+        if std::env::var("TERM").is_ok_and(|term| term == "xterm" || term.starts_with("xterm-"))
+            && let Ok(version) = std::env::var("XTERM_VERSION")
+        {
+            cursor = cursor.with_xterm_version(&version);
+        }
         Self {
             out: Terminal::new(),
             pty,
@@ -90,7 +97,7 @@ impl Screen {
             cols,
             rows,
             restore,
-            cursor: CursorTracker::new(cols, rows),
+            cursor,
             paint: PaintClock::forced(),
             deferred_panel_reflow_rows: None,
         }
