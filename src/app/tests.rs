@@ -2925,6 +2925,39 @@ fn ctrl_x_starts_built_queue_without_reusing_previous_success() {
 }
 
 #[test]
+fn restoring_skipped_conditional_keeps_unknown_predecessor() {
+    let mut s = make_state();
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let mut w: Shell = Box::new(VecWriter(buf.clone()));
+    lifecycle::command_ended(&mut s, Some(0));
+    handle_key(
+        KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL),
+        &mut s,
+        &mut w,
+    );
+    s.queue.push("echo done", true);
+    s.queue_dirty = true;
+    let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    handle_key(ctrl_x, &mut s, &mut w);
+    assert!(s.queue.is_empty());
+    assert!(buf.lock().unwrap().is_empty());
+    assert!(s.status.contains("skipped chained item"));
+
+    handle_key(
+        KeyEvent::new(KeyCode::Char('u'), KeyModifiers::ALT),
+        &mut s,
+        &mut w,
+    );
+    assert!(s.queue.paused);
+    assert_eq!(s.queue.len(), 1);
+    assert!(s.queue.items()[0].conditional);
+    handle_key(ctrl_x, &mut s, &mut w);
+    assert!(buf.lock().unwrap().is_empty());
+    assert!(s.queue.is_empty());
+    assert!(s.status.contains("skipped chained item"));
+}
+
+#[test]
 fn ctrl_x_starts_built_queue_without_extra_toggle() {
     let mut s = make_state();
     s.shell_state = ShellState::AtPrompt;
