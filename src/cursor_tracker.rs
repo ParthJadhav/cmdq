@@ -7,6 +7,8 @@
 use unicode_width::UnicodeWidthChar;
 
 pub(crate) const MAX_CSI_BYTES: usize = 4096;
+// SGR 0 clears the list, so its key is free for the terminal's own restore.
+const CSI_RESTORE: u8 = 0;
 type Rendition = Vec<(u8, String)>;
 
 #[derive(Debug, Clone)]
@@ -315,6 +317,10 @@ impl CursorTracker {
         self.sgr.iter().map(|(_, sequence)| sequence.as_bytes())
     }
 
+    pub fn style_moves_cursor(&self) -> bool {
+        self.sgr.iter().any(|&(key, _)| key == CSI_RESTORE)
+    }
+
     fn save_cursor(&mut self) {
         self.saved = Some(self.position());
         self.saved_sgr.clone_from(&self.sgr);
@@ -362,7 +368,10 @@ impl CursorTracker {
                         25 => !matches!(key, 5 | 6),
                         _ => key != code - 20,
                     });
-                    continue;
+                    if !self.style_moves_cursor() {
+                        continue;
+                    }
+                    code
                 }
                 30..=39 | 90..=97 => 38,
                 40..=49 | 100..=107 => 48,
@@ -392,7 +401,7 @@ impl CursorTracker {
                 }
             }
             self.sgr.retain(|(k, _)| *k != key);
-            if !matches!(code, 39 | 49 | 59) {
+            if !matches!(code, 39 | 49 | 59) || self.style_moves_cursor() {
                 sequence.push('m');
                 self.sgr.push((key, sequence));
             }
@@ -474,8 +483,16 @@ impl CursorTracker {
                     }
                 }
             }
-            b'A' => self.row = self.row.saturating_sub(param_or(&params, 0, 1)),
-            b'B' => {
+            b'A' | b'F' => {
+                self.row = self.row.saturating_sub(param_or(&params, 0, 1));
+                if final_byte == b'F' {
+                    self.col = 0;
+                }
+            }
+            b'B' | b'E' => {
+                if final_byte == b'E' {
+                    self.col = 0;
+                }
                 self.row = self
                     .row
                     .saturating_add(param_or(&params, 0, 1))
@@ -508,11 +525,21 @@ impl CursorTracker {
                     self.set_position(0, 0);
                 }
             }
-            // Assume position-only CSI saves unless the terminal is known.
+            // Without a terminal identity, replay the child's restore after
+            // the preceding SGRs. Position-only terminals keep those SGRs,
+            // while xterm retrieves its saved rendition. Never overwrite
+            // the child's save slot. Later SGRs (including selective resets)
+            // follow the restore, and a full reset discards it.
             b's' if self.csi.is_empty() && !self.csi_saves_rendition => {
                 self.saved = Some(self.position());
             }
-            b'u' if self.csi.is_empty() && !self.csi_saves_rendition => self.restore_position(),
+            b'u' if self.csi.is_empty() && !self.csi_saves_rendition => {
+                if self.saved.is_some() {
+                    self.sgr.retain(|&(key, _)| key != CSI_RESTORE);
+                    self.sgr.push((CSI_RESTORE, "\x1b[u".into()));
+                }
+                self.restore_position();
+            }
             b's' if self.csi.is_empty() => self.save_cursor(),
             b'u' if self.csi.is_empty() => self.restore_cursor(),
             _ => {}

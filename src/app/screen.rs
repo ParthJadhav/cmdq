@@ -147,9 +147,12 @@ impl Screen {
         Ok(())
     }
 
-    fn restore_shell_style(&mut self) -> Result<()> {
+    fn restore_shell_style(&mut self, (col, row): (u16, u16)) -> Result<()> {
         for style in self.cursor.shell_style() {
             self.out.write_all(style)?;
+        }
+        if self.cursor.style_moves_cursor() {
+            self.out.queue(MoveTo(col, row))?;
         }
         Ok(())
     }
@@ -173,8 +176,8 @@ impl Screen {
         if let PanelLayout::Reserved { height } = desired {
             panel::reserve(&mut self.out, height, rows, cols, shell_cursor)?;
         }
-        self.restore_shell_style()?;
         self.layout = desired;
+        self.restore_shell_style((shell_cursor.0, shell_cursor.1.min(self.shell_rows() - 1)))?;
         Ok(())
     }
 
@@ -283,7 +286,7 @@ impl Screen {
                     new_rows,
                     self.cursor.position(),
                 )?;
-                self.restore_shell_style()?;
+                self.restore_shell_style((col, row))?;
                 self.cursor.set_size(new_cols, new_rows);
                 self.cursor.set_position(col, row);
                 self.deferred_panel_reflow_rows =
@@ -296,11 +299,11 @@ impl Screen {
             panel::restore_full_screen(&mut self.out, new_rows)?;
             self.begin_panel_output()?;
             clear_reappeared_panel_rows(&mut self.out, reflow_rows, old_rows, new_rows)?;
-            self.restore_shell_style()?;
             let (col, row) = self.cursor.position();
             self.cursor.set_size(new_cols, new_rows);
             self.cursor
                 .set_position(col, row.saturating_add(new_rows - old_rows));
+            self.restore_shell_style(self.cursor.position())?;
         }
         Ok(())
     }
@@ -331,7 +334,7 @@ impl Screen {
             return Ok(true);
         }
         self.begin_panel_output()?;
-        panel::paint(
+        let painted_cursor = panel::paint(
             &mut self.out,
             view,
             height,
@@ -340,7 +343,7 @@ impl Screen {
             cursor_in_input,
             self.cursor.position(),
         )?;
-        self.restore_shell_style()?;
+        self.restore_shell_style(painted_cursor)?;
         self.paint.painted(key);
         Ok(false)
     }

@@ -75,7 +75,11 @@ impl Harness {
         cmd.arg("--shell");
         cmd.arg("/bin/bash");
         cmd.env("TERM", "xterm-256color");
-        cmd.env("XTERM_VERSION", version);
+        if version.is_empty() {
+            cmd.env_remove("XTERM_VERSION");
+        } else {
+            cmd.env("XTERM_VERSION", version);
+        }
         cmd.env("HOME", tmp);
         if let Some(delay) = delay_ms {
             cmd.env("CMDQ_PANEL_DELAY_MS", delay.to_string());
@@ -1533,6 +1537,41 @@ fn panel_repaint_csi_restore_moves_cursor_without_changing_color() {
         true,
         "XTerm(390)",
     );
+}
+
+#[test]
+fn panel_repaint_defers_ambiguous_color_restore_to_terminal() {
+    let repaint = repaint_before_second_write(r"\033[0m\033[s\033[31m\033[u", b"\x1b[ufirst");
+    let restored = repaint.rsplit_once("\x1b[0m").unwrap().1;
+    // Position-only terminals keep red. Xterm restores the saved default
+    // even when it hasn't advertised its version.
+    assert!(
+        restored.contains("\x1b[31m\x1b[u\x1b[30;10H"),
+        "{repaint:?}"
+    );
+
+    let repaint = repaint_before_second_write(
+        r"\033[3;4H\033[31m\033[s\033[0m\033[u\033[39m",
+        b"\x1b[39mfirst",
+    );
+    let restored = repaint.rsplit_once("\x1b[0m").unwrap().1;
+    assert!(restored.contains("\x1b[u\x1b[39m"), "{repaint:?}");
+    assert!(restored.ends_with("\x1b[3;9H"), "{repaint:?}");
+}
+
+#[test]
+fn panel_repaint_tracks_line_moves_during_mouse_capture() {
+    for (movement, position) in [
+        (r"\033[4F", "\x1b[1;6H"),
+        (r"\033[E", "\x1b[6;6H"),
+        (r"\033[0F", "\x1b[4;6H"),
+    ] {
+        let repaint = repaint_before_second_write(
+            &format!(r"\033[H\033[?1000h\033[5;4H{movement}\033[?1000l"),
+            b"first",
+        );
+        assert!(repaint.ends_with(position), "{movement}: {repaint:?}");
+    }
 }
 
 #[test]
