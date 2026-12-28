@@ -80,8 +80,8 @@ enum ShellState {
 }
 
 /// How long to wait for the terminal's cursor-position reply at startup.
-/// Every real terminal answers well within this; the fallback is the old
-/// bottom-row assumption.
+/// Most terminals answer well within this. Until a slower one does, assume
+/// the bottom row; [`Screen::apply_late_shell_cursor`] then corrects it.
 #[cfg(unix)]
 const CURSOR_QUERY_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -521,6 +521,9 @@ pub fn run_with_config_exit_status(cfg: AppConfig, config: Config) -> Result<u32
     let initial_cursor = crossterm::cursor::position().ok();
     if let Some((col, row)) = initial_cursor {
         screen.set_shell_cursor(col, row);
+    } else {
+        #[cfg(unix)]
+        screen.await_shell_cursor();
     }
 
     let result = loop {
@@ -579,6 +582,10 @@ pub fn run_with_config_exit_status(cfg: AppConfig, config: Config) -> Result<u32
                     .write_all(&bytes)
                     .context("forward terminal reply")?;
                 shell_writer.flush()?;
+                None
+            }
+            Some(crate::terminal_input::Input::LateCursorReport(position)) => {
+                screen.apply_late_shell_cursor(position);
                 None
             }
             None => None,

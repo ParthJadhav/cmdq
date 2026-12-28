@@ -24,6 +24,10 @@ use crate::pty::ShellPty;
 /// the status-message fade timer.
 const PANEL_MIN_REPAINT_INTERVAL: Duration = Duration::from_millis(33);
 
+/// Output kept while the startup cursor report is late. A shell that printed
+/// more than this has reached the bottom row anyway.
+const MAX_STARTUP_OUTPUT: usize = 64 * 1024;
+
 const MIN_PANEL_COLS: u16 = 20;
 const MIN_PANEL_ROWS: u16 = 5;
 
@@ -75,6 +79,9 @@ pub(super) struct Screen {
     rows: u16,
     restore: SharedRestoreState,
     cursor: CursorTracker,
+    /// The tracker at startup and the output since, while the terminal has
+    /// not yet said where the shell started.
+    startup: Option<(CursorTracker, Vec<u8>)>,
     paint: PaintClock,
     /// Reflowed panel rows a shrink pushed above the viewport; they come
     /// back into view when the terminal grows again.
@@ -104,6 +111,7 @@ impl Screen {
             rows,
             restore,
             cursor,
+            startup: None,
             paint: PaintClock::forced(),
             deferred_panel_reflow_rows: None,
         }
@@ -125,11 +133,32 @@ impl Screen {
         self.cursor.set_position(col, row);
     }
 
+    #[cfg(unix)]
+    pub(super) fn await_shell_cursor(&mut self) {
+        self.startup = Some((self.cursor.clone(), Vec::new()));
+    }
+
+    /// The terminal reported the shell's starting position late: follow the
+    /// output since then again, from the right place.
+    #[cfg(unix)]
+    pub(super) fn apply_late_shell_cursor(&mut self, (col, row): (u16, u16)) {
+        if let Some((mut cursor, output)) = self.startup.take() {
+            cursor.set_size(self.cols, self.rows);
+            cursor.set_position(col, row);
+            cursor.feed(&output);
+            self.cursor = cursor;
+        }
+    }
+
     /// Move to `desired`: release/reserve rows, size the PTY to the rows the
     /// shell owns, record the layout for the exit paths, re-sync the cursor
     /// tracker and repaint. Re-sizing to an unchanged size is free: the
     /// kernel only signals the shell when the size differs.
     pub(super) fn set_layout(&mut self, desired: PanelLayout) -> Result<()> {
+        if desired != PanelLayout::Hidden {
+            // Reserving rows already acted on the tracked position.
+            self.startup = None;
+        }
         if self.layout != desired {
             self.transition(desired)?;
         }
@@ -224,8 +253,7 @@ impl Screen {
         focus_events: bool,
     ) -> Result<()> {
         if alt_screen {
-            write!(self.out, "{ALT_SCREEN_EXIT}")?;
-            self.cursor.feed(ALT_SCREEN_EXIT.as_bytes());
+            self.write_shell_output(ALT_SCREEN_EXIT.as_bytes());
         }
         if mouse_capture {
             write!(self.out, "{MOUSE_TRACKING_OFF}")?;
@@ -259,6 +287,13 @@ impl Screen {
     pub(super) fn write_shell_output(&mut self, bytes: &[u8]) {
         let _ = self.out.write_all(bytes);
         self.cursor.feed(bytes);
+        if let Some((_, output)) = &mut self.startup {
+            if output.len() + bytes.len() <= MAX_STARTUP_OUTPUT {
+                output.extend_from_slice(bytes);
+            } else {
+                self.startup = None;
+            }
+        }
     }
 
     /// Apply a terminal resize. `reflowed_panel_rows` is how many rows the

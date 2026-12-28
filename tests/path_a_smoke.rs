@@ -82,6 +82,8 @@ impl Harness {
         cmd.arg("--shell");
         cmd.arg("/bin/bash");
         cmd.env("TERM", "xterm-256color");
+        // Apple's Bash otherwise prints a notice above the first prompt.
+        cmd.env("BASH_SILENCE_DEPRECATION_WARNING", "1");
         cmd.env_remove("TMUX");
         cmd.env_remove("ALACRITTY_WINDOW_ID");
         if version.is_empty() {
@@ -1773,6 +1775,48 @@ fn help_releases_clean_rows_when_mouse_capture_starts() {
     assert!(
         contains(&release[..erase], b"\x1b[0m") || contains(&release[..erase], b"\x1b[49m"),
         "Help rows erased with the child's red background"
+    );
+}
+
+/// A busy terminal can answer the startup cursor query after cmdq stopped
+/// waiting. The rows above the panel must not scroll away because of it.
+#[test]
+fn late_cursor_report_keeps_the_command_line_in_place() {
+    let h = Harness::spawn_configured("latecursor", 30, 100, Some(150));
+    let mut writer = h.writer();
+    let mut output = Vec::new();
+    let timeout = Duration::from_secs(5);
+    assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"\x1b[6n")));
+    std::thread::sleep(Duration::from_millis(400));
+    writer.write_all(b"\x1b[1;1R").unwrap();
+    writer.flush().unwrap();
+    h.run_after_reserve(
+        &mut writer,
+        &mut output,
+        r#"while [ ! -f "$HOME/resume" ]; do sleep 0.02; done
+           printf 'active\033[?1000h\033[?1000l'
+           while [ ! -f "$HOME/finish" ]; do sleep 0.02; done"#,
+    );
+    writer.write_all(b"\x1bOP").unwrap();
+    writer.flush().unwrap();
+    assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"close help")));
+    std::fs::write(h.home.path().join("resume"), b"").unwrap();
+    assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"\x1b[?1000l")));
+    std::fs::write(h.home.path().join("finish"), b"").unwrap();
+    h.shutdown();
+
+    let stream = String::from_utf8_lossy(&output);
+    assert!(
+        !stream.contains("\x1b[30;1H\n"),
+        "opening the panel scrolled the command away: {stream:?}"
+    );
+    assert!(
+        stream.contains("\x1b[2;1Hactive"),
+        "output left the row below its command: {stream:?}"
+    );
+    assert!(
+        !stream.contains(";1R"),
+        "the shell received cmdq's own cursor report: {stream:?}"
     );
 }
 
