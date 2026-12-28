@@ -45,6 +45,15 @@ enum State {
     Csi,
     Osc,
     String,
+    /// A DCS string before its payload, which tmux treats differently.
+    DcsHeader,
+    /// A string that only ESC \ ends, or also BEL when it is an OSC.
+    Payload {
+        osc: bool,
+    },
+    PayloadEsc {
+        osc: bool,
+    },
     Utf8,
 }
 
@@ -227,9 +236,39 @@ impl CursorTracker {
     }
 
     fn step(&mut self, b: u8) {
+        let before = self.state;
+        self.advance(b);
+        // tmux forgets the character CSI b repeats after any control or
+        // finished escape sequence, but not after a control string.
+        let control = b < 0x20 && b != 0x1b;
+        if self.terminal == Terminal::Tmux
+            && match before {
+                State::Ground => control,
+                State::Esc | State::EscIntermediate(_) | State::Csi => {
+                    control || self.state == State::Ground
+                }
+                _ => false,
+            }
+        {
+            self.last_width = 0;
+        }
+    }
+
+    fn advance(&mut self, b: u8) {
         match self.state {
             State::Utf8 => self.continue_utf8(b),
-            // CAN/SUB cancel any sequence. ESC starts a fresh one even inside
+            State::Payload { osc } => match b {
+                0x1b => self.state = State::PayloadEsc { osc },
+                0x07 if osc => self.state = State::Ground,
+                _ => {}
+            },
+            State::PayloadEsc { osc } => match b {
+                b'\\' => self.state = State::Ground,
+                // In tmux a doubled ESC is payload, even before a backslash.
+                0x1b if self.terminal != Terminal::Tmux => {}
+                _ => self.state = State::Payload { osc },
+            },
+            // CAN/SUB cancel any other sequence. ESC starts a fresh one even inside
             // a control string, so its usual ESC \ terminator also ends in Ground.
             _ if matches!(b, 0x18 | 0x1a) => self.state = State::Ground,
             _ if b == 0x1b => self.state = State::Esc,
@@ -268,6 +307,12 @@ impl CursorTracker {
                     self.csi.clear();
                     self.state = State::Csi;
                 }
+                // ESC k names the window in both multiplexers.
+                b']' | b'P' | b'_' | b'^' | b'k' if self.terminal == Terminal::Screen => {
+                    self.state = State::Payload { osc: b == b']' };
+                }
+                b'P' if self.terminal == Terminal::Tmux => self.state = State::DcsHeader,
+                b'k' if self.terminal == Terminal::Tmux => self.state = State::String,
                 b']' => {
                     self.state = State::Osc;
                 }
@@ -320,7 +365,10 @@ impl CursorTracker {
                 }
             }
             State::Osc if b == 0x07 => self.state = State::Ground,
-            State::Osc | State::String => {}
+            State::DcsHeader if (0x40..=0x7e).contains(&b) => {
+                self.state = State::Payload { osc: false };
+            }
+            State::Osc | State::String | State::DcsHeader => {}
         }
     }
 

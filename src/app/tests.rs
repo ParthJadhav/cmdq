@@ -3594,3 +3594,69 @@ fn tabs_repeats_and_alignment_move_the_cursor() {
         assert_eq!(cursor.position(), position, "{movement:?}");
     }
 }
+
+#[test]
+fn multiplexer_passthrough_never_moves_or_colors_the_shell() {
+    for (term, in_tmux) in [
+        ("tmux-256color", false),
+        ("xterm-256color", true),
+        ("screen", false),
+    ] {
+        for payload in [
+            "\x1bPtmux;\x1b\x1b[5;4H\x1b\x1b[31m\x1b\\",
+            // Neither multiplexer lets CAN or SUB cancel the payload.
+            "\x1bPtmux;\x18\x1b[5;4H\x1a\x1b[31m\x1b\\",
+        ] {
+            let mut cursor = terminal_cursor().with_multiplexer(term, in_tmux);
+            cursor.feed(format!("\x1b[H{payload}first").as_bytes());
+            assert_eq!(cursor.position(), (5, 0), "{term} {payload:?}");
+            assert_eq!(cursor.shell_style().next(), None, "{term} {payload:?}");
+        }
+    }
+}
+
+#[test]
+fn tmux_passthrough_ends_only_at_an_undoubled_terminator() {
+    for (payload, position) in [
+        // A nested string arrives with its own terminator's ESC doubled.
+        ("\x1bPtmux;\x1b\x1bPq\x1b\x1b\\hidden\x1b\\", (5, 0)),
+        // Before the payload starts, ESC still cancels the string.
+        ("\x1bP\x1b[5;4H", (8, 4)),
+    ] {
+        let mut cursor = terminal_cursor().with_multiplexer("tmux-256color", false);
+        cursor.feed(format!("\x1b[H{payload}first").as_bytes());
+        assert_eq!(cursor.position(), position, "{payload:?}");
+    }
+}
+
+#[test]
+fn multiplexer_window_titles_do_not_move_the_cursor() {
+    for term in ["tmux-256color", "screen"] {
+        let mut cursor = terminal_cursor().with_multiplexer(term, false);
+        cursor.feed(b"\x1b[H\x1bktitle\x1b\\first");
+        assert_eq!(cursor.position(), (5, 0), "{term}");
+    }
+    // screen reads a stray escape inside a title as part of it.
+    let mut cursor = terminal_cursor().with_multiplexer("screen", false);
+    cursor.feed(b"\x1b[H\x1b]0;a\x1b[5;4Hb\x07first");
+    assert_eq!(cursor.position(), (5, 0));
+}
+
+#[test]
+fn tmux_repeats_only_directly_after_a_character() {
+    for (sequence, col) in [
+        ("x\x1b[3b", 4),
+        ("x\r\x1b[3b", 0),
+        ("x\x18\x1b[3b", 1),
+        ("x\x1b[0m\x1b[3b", 1),
+        ("x\x1b(B\x1b[3b", 1),
+        ("x\x1b[3b\x1b[3b", 4),
+        // A title ended by BEL keeps the character, one ended by ESC \ does not.
+        ("x\x1b]0;title\x07\x1b[3b", 4),
+        ("x\x1b]0;title\x1b\\\x1b[3b", 1),
+    ] {
+        let mut cursor = terminal_cursor().with_multiplexer("tmux-256color", false);
+        cursor.feed(format!("\x1b[H{sequence}").as_bytes());
+        assert_eq!(cursor.position(), (col, 0), "{sequence:?}");
+    }
+}
