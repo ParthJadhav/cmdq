@@ -3660,3 +3660,38 @@ fn tmux_repeats_only_directly_after_a_character() {
         assert_eq!(cursor.position(), (col, 0), "{sequence:?}");
     }
 }
+
+#[test]
+fn lines_are_clipped_while_autowrap_is_off() {
+    let line = "x".repeat(120);
+    for (sequence, position) in [
+        (format!("\x1b[?7l{line}"), (99, 0)),
+        (format!("\x1b[?7l{line}\x1b[?7h\rfirst"), (5, 0)),
+        ("\x1b[?7l\x1b[1;99Hx\x1b[50b".into(), (99, 0)),
+        ("\x1b[?7l\x1b[1;100H漢漢".into(), (99, 0)),
+        // Only the wrap is lost, line feeds still move down.
+        (format!("\x1b[?7l{line}\r\n{line}\r\n"), (0, 2)),
+        // The mode survives a cursor restore, but not a reset.
+        (format!("\x1b7\x1b[?7l\x1b8{line}"), (99, 0)),
+        (format!("\x1b[?7l\x1bc{line}"), (20, 1)),
+        (format!("\x1b[?7l\x1b[!p{line}"), (20, 1)),
+    ] {
+        let mut cursor = terminal_cursor();
+        cursor.feed(format!("\x1b[H{sequence}").as_bytes());
+        assert_eq!(cursor.position(), position, "{sequence:?}");
+    }
+}
+
+#[test]
+fn clipped_line_wraps_again_once_autowrap_returns() {
+    // Multiplexers stay on the last cell, others wait beyond it to wrap.
+    for (term, position) in [
+        ("xterm-256color", (1, 1)),
+        ("tmux-256color", (99, 0)),
+        ("screen", (99, 0)),
+    ] {
+        let mut cursor = terminal_cursor().with_multiplexer(term, false);
+        cursor.feed(format!("\x1b[H\x1b[?7l{}\x1b[?7hy", "x".repeat(120)).as_bytes());
+        assert_eq!(cursor.position(), position, "{term}");
+    }
+}

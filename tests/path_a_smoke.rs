@@ -1594,6 +1594,16 @@ fn panel_repaint_homes_after_origin_mode_during_mouse_capture() {
 }
 
 #[test]
+fn panel_repaint_follows_clipped_lines_during_mouse_capture() {
+    let line = "x".repeat(120);
+    let repaint = repaint_before_second_write(
+        &format!(r"\033[H\033[?1000h\033[?7l{line}\033[?7h\r\033[?1000l"),
+        b"first",
+    );
+    assert!(repaint.ends_with("\x1b[1;6H"), "{repaint:?}");
+}
+
+#[test]
 fn panel_repaint_keeps_cursor_after_repeated_alternate_screen_exit() {
     let repaint = repaint_before_second_write(
         r"\033[H\033[?1049h\033[?1049lpanic\nlast\n\033[?1049l",

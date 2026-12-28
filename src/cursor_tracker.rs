@@ -67,6 +67,8 @@ pub struct CursorTracker {
     margins: (u16, u16),
     /// Whether rows count from the top margin (DECOM).
     origin: bool,
+    /// Whether text continues on the next row at the last column (DECAWM).
+    autowrap: bool,
     /// Cells of the last printed character, which CSI b repeats.
     last_width: usize,
     saved: SavedCursor,
@@ -91,6 +93,7 @@ impl CursorTracker {
             rows: rows.max(1),
             margins: (0, rows.max(1) - 1),
             origin: false,
+            autowrap: true,
             last_width: 0,
             saved: SavedCursor::default(),
             other_saved: SavedCursor::default(),
@@ -217,6 +220,10 @@ impl CursorTracker {
     /// Equivalent to `n` consecutive `printable_width(1)` calls.
     fn printable_run(&mut self, n: usize) {
         self.last_width = 1;
+        if !self.autowrap {
+            self.clip(n);
+            return;
+        }
         let cols = self.cols.max(1) as usize;
         let col = (self.col as usize).min(cols);
         if col + n <= cols {
@@ -233,6 +240,15 @@ impl CursorTracker {
         } else {
             self.col = cols as u16;
         }
+    }
+
+    /// Print without autowrap, where the last column takes all excess text.
+    fn clip(&mut self, width: usize) {
+        // Multiplexers stay on that column. Others wait beyond it, so the next
+        // character wraps if autowrap returns first.
+        let last = self.cols - u16::from(self.multiplexer());
+        let col = (self.col as usize).saturating_add(width);
+        self.col = col.min(last.max(self.col) as usize) as u16;
     }
 
     fn step(&mut self, b: u8) {
@@ -377,6 +393,10 @@ impl CursorTracker {
             return;
         }
         self.last_width = width;
+        if !self.autowrap {
+            self.clip(width);
+            return;
+        }
         let width = width.min(self.cols as usize) as u16;
         if self.col >= self.cols || self.col.saturating_add(width) > self.cols {
             self.linefeed();
@@ -630,6 +650,10 @@ impl CursorTracker {
             // DECSTR resets rendition and margins without moving the cursor.
             self.margins = (0, self.rows - 1);
             self.origin = false;
+            // Alacritty and the multiplexers have no DECSTR.
+            if !self.multiplexer() && self.terminal != Terminal::Alacritty {
+                self.autowrap = true;
+            }
             self.sgr.clear();
             self.saved.sgr.clear();
             self.saved.csi_sgr.clear();
@@ -653,6 +677,7 @@ impl CursorTracker {
                             self.goto_row(1);
                             self.col = 0;
                         }
+                        7 => self.autowrap = enable,
                         47 | 1047 => self.set_alt_screen(enable),
                         1048 if self.multiplexer() || self.terminal == Terminal::Alacritty => {}
                         1048 if enable => self.save_cursor_alias(),
@@ -823,6 +848,8 @@ mod tests {
             b"\x1b[K",
             b"\x1b7",
             b"\x1b8",
+            b"\x1b[?7l",
+            b"\x1b[?7h",
             b"\x1b]0;title\x07",
             "é".as_bytes(),
             "漢".as_bytes(),
