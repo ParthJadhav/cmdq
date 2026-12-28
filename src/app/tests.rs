@@ -3200,6 +3200,70 @@ fn ctrl_x_forwarding_can_be_configured_or_preserved_for_a_prompt_chord() {
 }
 
 #[test]
+fn ctrl_x_reaches_the_shell_while_the_prompt_contents_are_uncertain() {
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+    fn plain(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+    let (up, tab, f2) = (
+        plain(KeyCode::Up),
+        plain(KeyCode::Tab),
+        plain(KeyCode::F(2)),
+    );
+    let cases: [(&str, &[KeyEvent], &[u8]); 5] = [
+        ("history", &[up], b"\x1b[A\x18\x05"),
+        ("completion", &[tab], b"\t\x18\x05"),
+        // Ctrl-U at the start of a recalled line erases nothing.
+        (
+            "kill at line start",
+            &[up, ctrl('a'), ctrl('u')],
+            b"\x1b[A\x01\x15\x18\x05",
+        ),
+        (
+            "typed past the open queue",
+            &[ctrl('q'), f2, plain(KeyCode::Char('l')), f2, ctrl('q')],
+            b"l\x18\x05",
+        ),
+        // Ctrl-C leaves a fresh line, so only Ctrl-E gets through.
+        ("cancelled", &[up, ctrl('c')], b"\x1b[A\x03\x05"),
+    ];
+    for (name, keys, forwarded) in cases {
+        let mut s = make_state();
+        s.shell_state = ShellState::AtPrompt;
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let mut w: Shell = Box::new(VecWriter(buf.clone()));
+        for key in keys.iter().copied().chain([ctrl('x'), ctrl('e')]) {
+            handle_key(key, &mut s, &mut w);
+        }
+        assert_eq!(&*buf.lock().unwrap(), forwarded, "{name}");
+
+        s.prompt.new_prompt();
+        buf.lock().unwrap().clear();
+        handle_key(ctrl('x'), &mut s, &mut w);
+        assert!(buf.lock().unwrap().is_empty(), "{name}: new prompt");
+    }
+}
+
+#[test]
+fn ctrl_x_reaches_the_shell_after_a_paste_past_the_open_queue() {
+    let mut s = make_state();
+    s.shell_state = ShellState::AtPrompt;
+    s.manual_passthrough = true;
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let mut w: Shell = Box::new(VecWriter(buf.clone()));
+    handle_paste("ls".into(), &mut s, &mut w);
+    s.manual_passthrough = false;
+    handle_key(
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+        &mut s,
+        &mut w,
+    );
+    assert_eq!(&*buf.lock().unwrap(), b"ls\x18");
+}
+
+#[test]
 fn running_an_idle_draft_captures_immediate_followup_typing() {
     let mut s = make_state();
     s.shell_state = ShellState::AtPrompt;

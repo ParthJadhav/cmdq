@@ -1027,6 +1027,31 @@ fn bash_multiline_paste_waits_for_enter_after_a_command() {
 }
 
 #[test]
+fn bash_edits_a_recalled_command_in_an_external_editor() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::sync::Arc::new(tempfile::tempdir().unwrap());
+    let editor = dir.path().join("editor");
+    std::fs::write(
+        &editor,
+        "#!/bin/sh\nsed s/original/edited/ \"$1\" > \"$1.new\" && mv \"$1.new\" \"$1\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let env = [("VISUAL", editor.to_str().unwrap())];
+    let Some(mut s) = Session::spawn("bash", "", dir, &env) else {
+        return;
+    };
+    s.command("printf original > result");
+    s.expect_file("result", "original");
+    s.expect(b"\x1b]133;B;cmdq=1");
+    s.drain(Duration::from_millis(150));
+
+    s.send(b"\x1b[A\x18\x05"); // Up, Ctrl-X Ctrl-E
+    s.expect_file("result", "edited");
+}
+
+#[test]
 fn manually_started_queue_gets_full_terminal_size() {
     for shell in ["bash", "zsh", "fish"] {
         let Some(mut s) = Session::new(shell) else {

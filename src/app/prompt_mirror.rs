@@ -19,6 +19,10 @@ pub(super) struct PromptMirror {
     line: String,
     cursor: usize,
     reliable: bool,
+    /// The shell's line may hold text the mirror cannot see, such as a recalled
+    /// or completed command. Unlike `reliable`, Ctrl-U and Enter leave this
+    /// set: Ctrl-U erases only what is before the cursor.
+    maybe_unseen_text: bool,
     /// The user submitted an incomplete construct (`if true`, `cat <<EOF`,
     /// `echo one |`). The shell is showing a continuation prompt, so the next
     /// Enter does not start a command.
@@ -31,6 +35,7 @@ impl Default for PromptMirror {
             line: String::new(),
             cursor: 0,
             reliable: true,
+            maybe_unseen_text: false,
             continuation: false,
         }
     }
@@ -42,8 +47,9 @@ impl PromptMirror {
         *self = Self::default();
     }
 
+    /// Whether the shell's line is known to be empty.
     pub(super) fn is_empty(&self) -> bool {
-        self.line.is_empty()
+        self.line.is_empty() && !self.maybe_unseen_text
     }
 
     pub(super) fn cancel_continuation(&mut self) {
@@ -171,10 +177,12 @@ impl PromptMirror {
         }
     }
 
-    fn invalidate(&mut self) {
+    /// The shell got input the mirror does not follow.
+    pub(super) fn invalidate(&mut self) {
         self.line.clear();
         self.cursor = 0;
         self.reliable = false;
+        self.maybe_unseen_text = true;
     }
 }
 
