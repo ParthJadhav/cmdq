@@ -237,6 +237,7 @@ impl Screen {
     }
 
     pub(super) fn record_alt_screen(&mut self, alt_screen: bool) {
+        self.cursor.set_alt_screen(alt_screen);
         if !alt_screen {
             self.alt_saves_style = false;
         }

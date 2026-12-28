@@ -7,6 +7,13 @@
 use unicode_width::UnicodeWidthChar;
 
 const MAX_CSI_BYTES: usize = 4096;
+type Rendition = Vec<(u8, String)>;
+
+#[derive(Debug, Clone)]
+struct SavedRendition {
+    attributes: Vec<u8>,
+    style: Rendition,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -27,8 +34,11 @@ pub struct CursorTracker {
     saved: Option<(u16, u16)>,
     state: State,
     csi: Vec<u8>,
-    sgr: Vec<(u8, String)>,
-    saved_sgr: Vec<(u8, String)>,
+    sgr: Rendition,
+    saved_sgr: Rendition,
+    other_saved_sgr: Rendition,
+    alternate: bool,
+    sgr_stack: Vec<SavedRendition>,
     utf8: [u8; 4],
     utf8_len: usize,
     utf8_needed: usize,
@@ -46,6 +56,9 @@ impl CursorTracker {
             csi: Vec::new(),
             sgr: Vec::new(),
             saved_sgr: Vec::new(),
+            other_saved_sgr: Vec::new(),
+            alternate: false,
+            sgr_stack: Vec::new(),
             utf8: [0; 4],
             utf8_len: 0,
             utf8_needed: 0,
@@ -74,7 +87,15 @@ impl CursorTracker {
         )
     }
 
-    /// Follow rendition changes on the main screen while a child owns the cursor.
+    // Each buffer owns its ESC 7 slot, even when the live style is shared.
+    pub fn set_alt_screen(&mut self, alternate: bool) {
+        if self.alternate != alternate {
+            std::mem::swap(&mut self.saved_sgr, &mut self.other_saved_sgr);
+            self.alternate = alternate;
+        }
+    }
+
+    /// Follow rendition changes while a child owns the cursor.
     pub fn feed_style(&mut self, bytes: &[u8]) {
         let position = (self.col, self.row, self.saved);
         self.feed(bytes);
@@ -329,6 +350,44 @@ impl CursorTracker {
     }
 
     fn finish_csi(&mut self, final_byte: u8) {
+        // XTPUSHSGR / XTPOPSGR, including xterm's #p and #q aliases.
+        if let Some(selection) = self.csi.strip_suffix(b"#") {
+            match final_byte {
+                b'{' | b'p' if self.sgr_stack.len() < 10 => {
+                    let attributes = parse_params(selection)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|code| match code {
+                            30 => Some(38), // foreground
+                            31 => Some(48), // background
+                            1..=5 | 7..=9 | 21 => Some(code as u8),
+                            _ => None,
+                        })
+                        .collect();
+                    self.sgr_stack.push(SavedRendition {
+                        attributes,
+                        style: self.sgr.clone(),
+                    });
+                }
+                b'}' | b'q' if selection.is_empty() => {
+                    if let Some(saved) = self.sgr_stack.pop() {
+                        if saved.attributes.is_empty() {
+                            self.sgr = saved.style;
+                        } else {
+                            self.sgr.retain(|(key, _)| !saved.attributes.contains(key));
+                            self.sgr.extend(
+                                saved
+                                    .style
+                                    .into_iter()
+                                    .filter(|(key, _)| saved.attributes.contains(key)),
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if final_byte == b'p' && self.csi == b"!" {
             // DECSTR resets rendition without moving the cursor.
             self.sgr.clear();

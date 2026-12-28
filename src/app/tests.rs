@@ -3378,3 +3378,19 @@ fn shell_escape_cancellation_resumes_after_control_strings() {
         }
     }
 }
+
+#[test]
+fn nested_rendition_pops_restore_only_selected_colors() {
+    let mut cursor = crate::cursor_tracker::CursorTracker::new(80, 10);
+    cursor.feed(b"\x1b[31;44m\x1b[30#");
+    cursor.feed(b"{\x1b[32;45m\x1b[#p\x1b[0m\x1b[#q");
+    assert_eq!(
+        cursor.shell_style().collect::<Vec<_>>(),
+        [b"\x1b[32m", b"\x1b[45m"]
+    );
+    cursor.feed(b"\x1b[#}\x1b[#}");
+    assert_eq!(
+        cursor.shell_style().collect::<Vec<_>>(),
+        [b"\x1b[45m", b"\x1b[31m"]
+    );
+}

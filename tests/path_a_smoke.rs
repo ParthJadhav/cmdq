@@ -1676,3 +1676,23 @@ fn panel_repaint_distinguishes_alternate_screen_styles() {
         );
     }
 }
+
+#[test]
+fn panel_repaint_respects_popped_rendition() {
+    check_repaint_color(r"\033[#{\033[31m\033[#}", b"\x1b[#}first", false);
+    check_repaint_color(r"\033[31m\033[#{\033[0m\033[#}", b"\x1b[#}first", true);
+}
+
+#[test]
+fn panel_repaint_keeps_saved_rendition_per_buffer() {
+    check_repaint_color(
+        r"\0337\033[?47h\033[31m\0337\033[0m\033[?47l\0338",
+        b"\x1b8first",
+        false,
+    );
+    check_repaint_color(
+        r"\033[31m\0337\033[?1047h\033[0m\0337\033[?1047l\0338",
+        b"\x1b8first",
+        true,
+    );
+}
