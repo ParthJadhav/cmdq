@@ -61,7 +61,7 @@ out of the way. At an idle shell, Ctrl-Q opens a queue; Ctrl-X starts it.
 | Ctrl-X | Pause, resume, or start the queue |
 | Ctrl-K twice | Clear the queue |
 | Alt-U | Restore the last removed/skipped batch, paused |
-| F2 | Type into the running program / return to queue |
+| F2 | Type into the running program or a paused shell / return to queue |
 | Ctrl-C | Interrupt the running command and pause the queue |
 | F1 | Show all shortcuts |
 

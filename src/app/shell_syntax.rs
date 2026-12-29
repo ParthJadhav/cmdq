@@ -1,30 +1,30 @@
 //! Guessing from one line of shell input whether the shell will run it or
 //! wait for more (open quotes, heredocs, `if` without `fi`, trailing `|`).
 
+/// How many blank or comment lines a multi-line paste submits first, and the
+/// submitted line after them, if any.
 pub(super) fn first_meaningful_submitted_paste_line(
     normalized: &str,
     prompt_buffer: &str,
     prompt_cursor: usize,
-) -> Option<String> {
+) -> (usize, Option<String>) {
     let mut parts = normalized.split('\n');
     let head = parts.next().unwrap_or_default();
     let before = &prompt_buffer[..prompt_cursor];
     let after = &prompt_buffer[prompt_cursor..];
     let first = format!("{before}{head}{after}");
     if !is_shell_noop_line(&first) {
-        return Some(first);
+        return (0, Some(first));
     }
 
-    let rest: Vec<&str> = parts.collect();
-    let submitted_rest = if normalized.ends_with('\n') {
-        rest.len()
-    } else {
-        rest.len().saturating_sub(1)
-    };
-    rest.into_iter()
-        .take(submitted_rest)
-        .find(|line| !is_shell_noop_line(line))
-        .map(str::to_string)
+    let mut rest: Vec<&str> = parts.collect();
+    // No line break follows the last piece, so it is not submitted.
+    rest.pop();
+    let noop = rest
+        .iter()
+        .take_while(|line| is_shell_noop_line(line))
+        .count();
+    (noop + 1, rest.get(noop).map(|line| line.to_string()))
 }
 
 fn is_shell_noop_line(line: &str) -> bool {
@@ -57,6 +57,16 @@ pub(super) fn is_likely_complete_shell_command(line: &str) -> bool {
 pub(super) fn line_may_start_shell_continuation(line: &str) -> bool {
     let trimmed = line.trim();
     !trimmed.is_empty() && !is_likely_complete_shell_command(trimmed)
+}
+
+/// Whether Bash and zsh surely reject this line instead of waiting for more: a
+/// plain command with a `)` that nothing opened. `case` patterns also use one.
+pub(super) fn is_certain_syntax_error(line: &str) -> bool {
+    line.contains(')')
+        && line
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b')'))
+        && !shell_keyword_present(line, "case")
 }
 
 fn has_unclosed_compound_construct(line: &str) -> bool {
