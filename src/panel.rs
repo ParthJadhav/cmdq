@@ -23,17 +23,39 @@ use std::io::{self, Write};
 use crossterm::{
     QueueableCommand,
     cursor::{Hide, MoveTo, Show},
-    style::{Color, Print, ResetColor, SetAttribute, SetForegroundColor},
+    style::{Attribute, Color, Print, SetAttribute, SetForegroundColor},
     terminal::{Clear, ClearType},
 };
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use crate::queue::Queue;
 
-/// The largest help panel we'll render. The actual height is clamped to
-/// what fits above the bottom edge.
-const HELP_MAX_ROWS: u16 = 29;
-
+const HELP_LINES: &[(&str, &str)] = &[
+    ("▶ running · ○ not started · ✎ editing", ""),
+    ("Enter", "queue command; run at prompt; save when editing"),
+    ("Ctrl-X", "pause / resume / start"),
+    ("Ctrl-Q", "open queue / return to shell"),
+    ("Alt-U", "restore removed or skipped commands, paused"),
+    ("F3", "dismiss notice"),
+    ("Ctrl-K twice", "clear queue"),
+    ("Edit", ""),
+    ("↑ / ↓", "select queued command"),
+    ("Esc", "cancel edit / clear draft"),
+    ("Alt-S", "toggle: always / if previous command succeeds"),
+    ("Ctrl-D (editing)", "remove command"),
+    ("Alt-↑ / Alt-↓", "reorder command"),
+    ("Terminal", ""),
+    ("F2", "type above / return to queue; keeps draft"),
+    ("Ctrl-C", "interrupt command; pause queue"),
+    ("Ctrl-Z", "suspend command"),
+    ("Ctrl-\\", "send SIGQUIT / return to queue"),
+    (
+        "Ctrl-D",
+        "quit; twice if running or queued; delete if draft has text",
+    ),
+    ("F1 / Esc / Enter", "close help"),
+];
 /// What a status message is, so the panel can decide whether it needs its
 /// own notice row without parsing the wording.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -109,7 +131,9 @@ pub fn panel_height(view: &PanelState<'_>, total_rows: u16) -> u16 {
     if view.show_help {
         // Leave at least 2 rows of shell visible above so the user keeps
         // some context (e.g. their prompt) while reading the help.
-        return total_rows.saturating_sub(2).min(HELP_MAX_ROWS);
+        return total_rows
+            .saturating_sub(2)
+            .min(1 + HELP_LINES.len() as u16);
     }
     let n = view.queue.len().min(view.max_queue_visible as usize);
     (3 + n + usize::from(panel_notice(view).is_some())).min(u16::MAX as usize) as u16
@@ -126,13 +150,16 @@ pub fn reflowed_panel_height(
 ) -> u16 {
     let new_cols = new_cols.max(1) as usize;
     if view.show_help {
-        // Help owns nearly the whole viewport and its title fills the row.
-        // Conservatively clear its resized footprint; at most the two shell
-        // context rows above it are affected on an extreme shrink.
-        let wraps = (old_cols.max(1) as usize).div_ceil(new_cols);
-        return (panel_height as usize)
-            .saturating_mul(wraps)
-            .min(u16::MAX as usize) as u16;
+        let cols = old_cols as usize;
+        let rows = cols.max(1).div_ceil(new_cols)
+            + help_rows(panel_height, cols)
+                .map(|(key, description)| {
+                    (display_width(&key) + display_width(&description))
+                        .max(1)
+                        .div_ceil(new_cols)
+                })
+                .sum::<usize>();
+        return rows.min(u16::MAX as usize) as u16;
     }
 
     let mut widths = Vec::with_capacity(panel_height as usize);
@@ -156,8 +183,8 @@ pub fn reflowed_panel_height(
         .take(list_capacity)
         .take(view.max_queue_visible as usize)
     {
-        let text = queue_row_text(view, i, item);
-        widths.push(display_width(&clip_to_width(&text, old_cols as usize)));
+        let text = queue_row_text(view, i, item, old_cols as usize);
+        widths.push(display_width(&clip_with_ellipsis(&text, old_cols as usize)));
     }
     while widths.len() < 2 + list_capacity {
         widths.push(0);
@@ -317,6 +344,33 @@ pub fn paint(
     out.flush()
 }
 
+// COLORFGBG ends in the background palette index when the terminal supplies it.
+fn accent(color: Color) -> Color {
+    match std::env::var("COLORFGBG")
+        .ok()
+        .as_deref()
+        .and_then(|v| v.rsplit(';').next())
+    {
+        Some("7" | "15") => match color {
+            Color::Cyan => Color::DarkCyan,
+            Color::Yellow => Color::DarkYellow,
+            _ => color,
+        },
+        Some("0" | "8") => color,
+        _ => Color::Reset,
+    }
+}
+
+fn span(out: &mut impl Write, text: &str, color: Color, attr: Option<Attribute>) -> io::Result<()> {
+    out.queue(SetForegroundColor(color))?;
+    if let Some(attr) = attr {
+        out.queue(SetAttribute(attr))?;
+    }
+    out.queue(Print(text))?;
+    out.queue(SetAttribute(Attribute::Reset))?;
+    Ok(())
+}
+
 fn paint_normal(
     out: &mut impl Write,
     view: &PanelState<'_>,
@@ -349,20 +403,13 @@ fn paint_normal(
         out.queue(MoveTo(0, row))?;
         out.queue(Clear(ClearType::CurrentLine))?;
         let selected = view.editing_index == Some(i);
-        out.queue(SetForegroundColor(if selected {
-            Color::Cyan
-        } else if i == 0 {
-            Color::White
-        } else {
-            Color::Grey
-        }))?;
-        if selected || i == 0 {
-            out.queue(SetAttribute(crossterm::style::Attribute::Bold))?;
-        }
-        let text = queue_row_text(view, i, item);
-        out.queue(Print(clip_with_ellipsis(&text, total_cols as usize)))?;
-        out.queue(SetAttribute(crossterm::style::Attribute::Reset))?;
-        out.queue(ResetColor)?;
+        let text = queue_row_text(view, i, item, total_cols as usize);
+        span(
+            out,
+            &clip_with_ellipsis(&text, total_cols as usize),
+            Color::Reset,
+            (selected || i == 0).then_some(Attribute::Bold),
+        )?;
         row += 1;
     }
 
@@ -377,12 +424,12 @@ fn paint_normal(
     if let Some(activity) = panel_notice(view).filter(|_| notice_rows(view, panel_height) > 0) {
         out.queue(MoveTo(0, row))?;
         out.queue(Clear(ClearType::CurrentLine))?;
-        out.queue(SetForegroundColor(Color::Yellow))?;
-        out.queue(Print(clip_with_ellipsis(
-            &display_control_chars(activity),
-            total_cols as usize,
-        )))?;
-        out.queue(ResetColor)?;
+        span(
+            out,
+            &clip_with_ellipsis(&display_control_chars(activity), total_cols as usize),
+            accent(Color::Yellow),
+            Some(Attribute::Bold),
+        )?;
         row += 1;
     }
 
@@ -391,22 +438,17 @@ fn paint_normal(
     let (line, cursor_col) = input_line(view, total_cols as usize);
     let typing_above = view.passthrough_to_child || view.shell_input || view.child_input_prompt;
     if typing_above {
-        out.queue(SetForegroundColor(Color::Grey))?;
-        out.queue(Print(line))?;
+        span(out, &line, Color::Reset, None)?;
     } else {
         let prefix = input_prefix(view, total_cols as usize);
-        out.queue(SetForegroundColor(Color::Cyan))?;
-        out.queue(SetAttribute(crossterm::style::Attribute::Bold))?;
-        out.queue(Print(&prefix))?;
-        out.queue(SetAttribute(crossterm::style::Attribute::Reset))?;
-        if view.input_buffer.is_empty() {
-            out.queue(SetForegroundColor(Color::DarkGrey))?;
-        } else {
-            out.queue(ResetColor)?;
-        }
-        out.queue(Print(&line[prefix.len()..]))?;
+        span(out, &prefix, accent(Color::Cyan), Some(Attribute::Bold))?;
+        span(
+            out,
+            &line[prefix.len()..],
+            Color::Reset,
+            view.input_buffer.is_empty().then_some(Attribute::Dim),
+        )?;
     }
-    out.queue(ResetColor)?;
 
     Ok(cursor_col)
 }
@@ -472,22 +514,27 @@ fn paint_header(
     }
     let header_width = display_width(&header);
     let cols = total_cols as usize;
-    out.queue(SetForegroundColor(if view.queue.paused {
-        Color::Yellow
+    let color = if view.queue.paused {
+        Some(accent(Color::Yellow))
     } else if view.running || view.editing_index.is_some() {
-        Color::Cyan
+        Some(accent(Color::Cyan))
     } else {
-        Color::Grey
-    }))?;
-    if header_width >= cols {
-        out.queue(Print(clip_to_width(&header, cols)))?;
-    } else {
-        out.queue(Print(header))?;
-        let pad = cols - header_width;
-        out.queue(SetForegroundColor(Color::DarkGrey))?;
-        out.queue(Print("─".repeat(pad)))?;
+        None
+    };
+    span(
+        out,
+        &clip_to_width(&header, cols),
+        color.unwrap_or(Color::Reset),
+        color.map(|_| Attribute::Bold),
+    )?;
+    if header_width < cols {
+        span(
+            out,
+            &"─".repeat(cols - header_width),
+            Color::Reset,
+            Some(Attribute::Dim),
+        )?;
     }
-    out.queue(ResetColor)?;
     Ok(())
 }
 
@@ -599,7 +646,12 @@ fn paint_hints(out: &mut impl Write, view: &PanelState<'_>, total_cols: u16) -> 
         } else {
             "Ctrl-K"
         };
-        out.queue(Print(clip_to_width(&format!("{key} again"), width)))?;
+        span(
+            out,
+            &clip_to_width(&format!("{key} again"), width),
+            accent(Color::Cyan),
+            Some(Attribute::Bold),
+        )?;
     }
     let mut painted = 0;
     for (index, &(key, label)) in fitted.iter().enumerate() {
@@ -612,59 +664,62 @@ fn paint_hints(out: &mut impl Write, view: &PanelState<'_>, total_cols: u16) -> 
         };
         out.queue(Print(" ".repeat(spacing)))?;
         painted += spacing;
-        out.queue(SetForegroundColor(if index == 0 && (key, label) != help {
-            Color::Cyan
+        let primary = index == 0 && (key, label) != help;
+        if primary {
+            span(out, key, accent(Color::Cyan), Some(Attribute::Bold))?;
         } else {
-            Color::Grey
-        }))?;
-        out.queue(SetAttribute(crossterm::style::Attribute::Bold))?;
-        out.queue(Print(key))?;
-        out.queue(SetAttribute(crossterm::style::Attribute::Reset))?;
-        out.queue(SetForegroundColor(Color::Grey))?;
-        out.queue(Print(format!(" {label}")))?;
+            span(out, key, Color::Reset, None)?;
+        }
+        span(
+            out,
+            &format!(" {label}"),
+            Color::Reset,
+            (!primary).then_some(Attribute::Dim),
+        )?;
         painted += hint_width((key, label));
     }
-    out.queue(ResetColor)?;
     Ok(())
 }
 
-fn queue_row_text(view: &PanelState<'_>, index: usize, item: &crate::queue::QueueItem) -> String {
-    let label = if view.editing_index == Some(index) {
-        " ✎  "
-    } else if index == 0 {
-        " ›  "
-    } else {
-        " ·  "
+fn command_prefix(marker: char, conditional: bool, cols: usize) -> String {
+    let condition = match (conditional, cols) {
+        (false, _) => "",
+        (true, 23..) => "if success ",
+        (true, _) => "if ✓ ",
     };
-    let condition = if item.conditional {
-        "[if success] "
-    } else {
-        ""
+    let padding = cols.saturating_sub(8 + display_width(condition));
+    let prefix = match padding {
+        4.. => format!(" {marker}  {condition}"),
+        3 => format!(" {marker} {condition}"),
+        _ => format!("{marker} {condition}"),
     };
-    format!("{label}{condition}{}", display_control_chars(&item.command))
+    clip_to_width(&prefix, cols.saturating_sub(1))
 }
 
-/// Keep the draft and queued command text aligned, with a distinct editing marker.
+fn queue_row_text(
+    view: &PanelState<'_>,
+    index: usize,
+    item: &crate::queue::QueueItem,
+    cols: usize,
+) -> String {
+    let marker = if view.editing_index == Some(index) {
+        '✎'
+    } else if index == 0 {
+        '›'
+    } else {
+        '·'
+    };
+    let prefix = command_prefix(marker, item.conditional, cols);
+    format!("{prefix}{}", display_control_chars(&item.command))
+}
+
 fn input_prefix(view: &PanelState<'_>, cols: usize) -> String {
-    let mut prompt = if view.editing_index.is_some() {
-        " ✎  ".to_string()
+    let marker = if view.editing_index.is_some() {
+        '✎'
     } else {
-        " ❯  ".to_string()
+        '❯'
     };
-    if view.conditional {
-        prompt.push_str("if success ");
-    }
-    // On narrow terminals, keep space for the actual command and cursor.
-    let prompt = if display_width(&prompt) + 8 > cols {
-        if view.conditional {
-            "if success ❯ ".to_string()
-        } else {
-            "❯ ".to_string()
-        }
-    } else {
-        prompt
-    };
-    clip_to_width(&prompt, cols.saturating_sub(1))
+    command_prefix(marker, view.conditional, cols)
 }
 
 /// Shared by painting, cursor placement and resize cleanup.
@@ -681,7 +736,14 @@ fn input_line(view: &PanelState<'_>, cols: usize) -> (String, usize) {
     let prefix_width = display_width(&prompt);
     let (display, cursor) = display_control_chars_with_cursor(view.input_buffer, view.input_cursor);
     let remaining = cols.saturating_sub(prefix_width);
-    let (text, offset) = input_window(&display, cursor, remaining);
+    // An interior cursor can occupy a text cell. A scrolled suffix needs
+    // a separate cell after its last glyph.
+    let width = if display_width(&display[..cursor]) >= remaining {
+        remaining.saturating_sub(1)
+    } else {
+        remaining
+    };
+    let (text, offset) = input_window(&display, cursor, width);
     let text = if view.input_buffer.is_empty() {
         clip_to_width("Next command…", remaining)
     } else {
@@ -690,103 +752,56 @@ fn input_line(view: &PanelState<'_>, cols: usize) -> (String, usize) {
     (format!("{prompt}{text}"), prefix_width + offset)
 }
 
-/// In-panel help: a tall list of shortcuts. When help is shown the panel
-/// occupies most of the screen so we have room for everything.
+// Share the clipped rows with resize cleanup, including the short-screen exit hint.
+fn help_rows(height: u16, cols: usize) -> impl Iterator<Item = (String, String)> {
+    let visible = (height.saturating_sub(1) as usize).min(HELP_LINES.len());
+    (0..visible).map(move |i| {
+        let (key, description) = if i + 1 == visible {
+            HELP_LINES[HELP_LINES.len() - 1]
+        } else {
+            HELP_LINES[i]
+        };
+        if description.is_empty() {
+            (clip_to_width(key, cols), String::new())
+        } else {
+            (
+                clip_to_width(&format!("  {key:<18}"), cols.min(20)),
+                clip_to_width(&format!(" {description}"), cols.saturating_sub(20)),
+            )
+        }
+    })
+}
+
 fn paint_help(
     out: &mut impl Write,
     top: u16,
     panel_height: u16,
     total_cols: u16,
 ) -> io::Result<()> {
+    let cols = total_cols as usize;
+    let title = " cmdq · keyboard shortcuts ";
+    let yellow = accent(Color::Yellow);
+    let cyan = accent(Color::Cyan);
     out.queue(MoveTo(0, top))?;
     out.queue(Clear(ClearType::CurrentLine))?;
-    out.queue(SetForegroundColor(Color::Yellow))?;
-    out.queue(SetAttribute(crossterm::style::Attribute::Bold))?;
-    out.queue(Print(clip_to_width(
-        " cmdq · keyboard shortcuts ",
-        total_cols as usize,
-    )))?;
-    out.queue(SetAttribute(crossterm::style::Attribute::Reset))?;
-    out.queue(SetForegroundColor(Color::DarkGrey))?;
-    let pad = (total_cols as usize).saturating_sub(" cmdq · keyboard shortcuts ".chars().count());
-    out.queue(Print("─".repeat(pad)))?;
-    out.queue(ResetColor)?;
+    span(
+        out,
+        &clip_to_width(title, cols),
+        yellow,
+        Some(Attribute::Bold),
+    )?;
+    let pad = cols.saturating_sub(display_width(title));
+    span(out, &"─".repeat(pad), Color::Reset, Some(Attribute::Dim))?;
 
-    let lines: &[(&str, &str)] = &[
-        ("▶ running · ○ not started · ✎ editing", ""),
-        ("Enter", "queue command; run at prompt; save when editing"),
-        ("Ctrl-X", "pause / resume / start"),
-        ("Ctrl-Q", "open queue / return to shell"),
-        ("Alt-U", "restore removed or skipped commands, paused"),
-        ("F3", "dismiss notice"),
-        ("Ctrl-K twice", "clear queue"),
-        ("Edit", ""),
-        ("↑ / ↓", "select queued command"),
-        ("Esc", "cancel edit / clear draft"),
-        ("Alt-S", "toggle: always / if previous command succeeds"),
-        ("Ctrl-D (editing)", "remove command"),
-        ("Alt-↑ / Alt-↓", "reorder command"),
-        ("Terminal", ""),
-        ("F2", "type above / return to queue; keeps draft"),
-        ("Ctrl-C", "interrupt command; pause queue"),
-        ("Ctrl-Z", "suspend command"),
-        ("Ctrl-\\", "send SIGQUIT / return to queue"),
-        (
-            "Ctrl-D",
-            "quit; twice if running or queued; delete if draft has text",
-        ),
-        ("F1 / Esc / Enter", "close help"),
-    ];
-    let avail = panel_height.saturating_sub(1) as usize;
-    let visible = avail.min(lines.len());
-    for i in 0..visible {
-        // On very short terminals, always keep the dismissal hint visible
-        // instead of trapping the user in a help view with no visible exit.
-        let (k, d) = if lines.len() > avail && i + 1 == visible {
-            lines[lines.len() - 1]
-        } else {
-            lines[i]
-        };
-        let row = top + 1 + i as u16;
-        out.queue(MoveTo(0, row))?;
+    for (i, (key, description)) in help_rows(panel_height, cols).enumerate() {
+        out.queue(MoveTo(0, top + 1 + i as u16))?;
         out.queue(Clear(ClearType::CurrentLine))?;
-        if k.is_empty() && d.is_empty() {
-            continue;
+        if description.is_empty() {
+            span(out, &key, yellow, Some(Attribute::Bold))?;
+        } else {
+            span(out, &key, cyan, Some(Attribute::Bold))?;
+            span(out, &description, Color::Reset, None)?;
         }
-        if k.is_empty() {
-            out.queue(SetForegroundColor(Color::Grey))?;
-            out.queue(SetAttribute(crossterm::style::Attribute::Italic))?;
-            out.queue(Print(clip_to_width(
-                &format!("  {}", d),
-                total_cols as usize,
-            )))?;
-            out.queue(SetAttribute(crossterm::style::Attribute::Reset))?;
-            out.queue(ResetColor)?;
-            continue;
-        }
-        if d.is_empty() {
-            out.queue(SetForegroundColor(Color::Yellow))?;
-            out.queue(SetAttribute(crossterm::style::Attribute::Bold))?;
-            out.queue(Print(clip_to_width(k, total_cols as usize)))?;
-            out.queue(SetAttribute(crossterm::style::Attribute::Reset))?;
-            out.queue(ResetColor)?;
-            continue;
-        }
-        let key_width = 20usize.min(total_cols as usize);
-        out.queue(SetForegroundColor(Color::Cyan))?;
-        out.queue(SetAttribute(crossterm::style::Attribute::Bold))?;
-        out.queue(Print(clip_to_width(&format!("  {:<18}", k), key_width)))?;
-        out.queue(SetAttribute(crossterm::style::Attribute::Reset))?;
-        out.queue(SetForegroundColor(Color::Grey))?;
-        let description_gap = usize::from((total_cols as usize) > key_width);
-        if description_gap > 0 {
-            out.queue(Print(" "))?;
-        }
-        out.queue(Print(clip_to_width(
-            d,
-            (total_cols as usize).saturating_sub(key_width + description_gap),
-        )))?;
-        out.queue(ResetColor)?;
     }
     Ok(())
 }
@@ -814,10 +829,6 @@ fn ansi_display_width(bytes: &[u8]) -> usize {
         }
     }
     display_width(&printable)
-}
-
-fn char_width(c: char) -> usize {
-    UnicodeWidthChar::width(c).unwrap_or(0)
 }
 
 fn display_control_chars(s: &str) -> String {
@@ -856,13 +867,13 @@ fn clip_to_width(s: &str, max_width: usize) -> String {
     } else {
         let mut out = String::new();
         let mut width = 0;
-        for c in s.chars() {
-            let cw = char_width(c);
+        for glyph in s.graphemes(true) {
+            let cw = display_width(glyph);
             if width + cw > max_width {
                 break;
             }
             width += cw;
-            out.push(c);
+            out.push_str(glyph);
         }
         out
     }
@@ -898,36 +909,21 @@ fn input_window(buffer: &str, cursor: usize, max_width: usize) -> (String, usize
 
     if before_width >= max_width {
         let suffix_budget = max_width.saturating_sub(1);
-        let mut suffix = String::new();
+        let mut start = before.len();
         let mut suffix_width = 0;
-        for c in before.chars().rev() {
-            let cw = char_width(c);
-            if suffix_width + cw > suffix_budget {
+        for (index, glyph) in before.grapheme_indices(true).rev() {
+            suffix_width += display_width(glyph);
+            if suffix_width > suffix_budget {
                 break;
             }
-            suffix_width += cw;
-            suffix.insert(0, c);
+            start = index;
         }
-        let mut visible = String::from("…");
-        visible.push_str(&suffix);
-        return (visible, 1 + suffix_width);
+        let visible = format!("…{}", &before[start..]);
+        let offset = display_width(&visible);
+        return (visible, offset);
     }
 
-    let remaining = max_width.saturating_sub(before_width);
-    if remaining == 0 {
-        return (before.to_string(), before_width);
-    }
-    let tail_budget = remaining.saturating_sub(1);
-    let mut tail = String::new();
-    let mut tail_width = 0;
-    for c in after.chars() {
-        let cw = char_width(c);
-        if tail_width + cw > tail_budget {
-            break;
-        }
-        tail_width += cw;
-        tail.push(c);
-    }
+    let tail = clip_to_width(after, max_width - before_width - 1);
     let mut visible = before.to_string();
     visible.push_str(&tail);
     visible.push('…');
@@ -1421,7 +1417,7 @@ mod tests {
         let (line, _) = input_line(&v, 100);
         assert!(line.starts_with(" ✎  "));
         assert!(line.contains("if success"));
-        assert!(queue_row_text(&v, 0, &q.items()[0]).contains("if success"));
+        assert!(queue_row_text(&v, 0, &q.items()[0], 100).contains("if success"));
     }
 
     #[test]

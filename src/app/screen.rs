@@ -24,6 +24,10 @@ use crate::pty::ShellPty;
 /// the status-message fade timer.
 const PANEL_MIN_REPAINT_INTERVAL: Duration = Duration::from_millis(33);
 
+/// Output kept while the startup cursor report is late. A shell that printed
+/// more than this has reached the bottom row anyway.
+const MAX_STARTUP_OUTPUT: usize = 64 * 1024;
+
 const MIN_PANEL_COLS: u16 = 20;
 const MIN_PANEL_ROWS: u16 = 5;
 
@@ -75,6 +79,9 @@ pub(super) struct Screen {
     rows: u16,
     restore: SharedRestoreState,
     cursor: CursorTracker,
+    /// The tracker at startup and the output since, while the terminal has
+    /// not yet said where the shell started.
+    startup: Option<(CursorTracker, Vec<u8>)>,
     paint: PaintClock,
     /// Reflowed panel rows a shrink pushed above the viewport; they come
     /// back into view when the terminal grows again.
@@ -83,6 +90,24 @@ pub(super) struct Screen {
 
 impl Screen {
     pub(super) fn new(pty: ShellPty, restore: SharedRestoreState, cols: u16, rows: u16) -> Self {
+        let term = std::env::var("TERM").unwrap_or_default();
+        let version = std::env::var("XTERM_VERSION")
+            .ok()
+            .filter(|_| term == "xterm" || term.starts_with("xterm-"));
+        // Alacritty and kitty may run with xterm's TERM, for example when their
+        // own is not installed.
+        let generic = term == "xterm-256color" && version.is_none();
+        let term = if generic && std::env::var_os("ALACRITTY_WINDOW_ID").is_some() {
+            "alacritty"
+        } else if generic && std::env::var_os("KITTY_WINDOW_ID").is_some() {
+            "xterm-kitty"
+        } else {
+            &term
+        };
+        // Multiplexers may inherit the outer terminal's XTERM_VERSION.
+        let cursor = CursorTracker::new(cols, rows)
+            .with_xterm_version(version.as_deref().unwrap_or_default())
+            .with_multiplexer(term, std::env::var_os("TMUX").is_some());
         Self {
             out: Terminal::new(),
             pty,
@@ -90,7 +115,8 @@ impl Screen {
             cols,
             rows,
             restore,
-            cursor: CursorTracker::new(cols, rows),
+            cursor,
+            startup: None,
             paint: PaintClock::forced(),
             deferred_panel_reflow_rows: None,
         }
@@ -112,11 +138,32 @@ impl Screen {
         self.cursor.set_position(col, row);
     }
 
+    #[cfg(unix)]
+    pub(super) fn await_shell_cursor(&mut self) {
+        self.startup = Some((self.cursor.clone(), Vec::new()));
+    }
+
+    /// The terminal reported the shell's starting position late: follow the
+    /// output since then again, from the right place.
+    #[cfg(unix)]
+    pub(super) fn apply_late_shell_cursor(&mut self, (col, row): (u16, u16)) {
+        if let Some((mut cursor, output)) = self.startup.take() {
+            cursor.set_size(self.cols, self.rows);
+            cursor.set_position(col, row);
+            cursor.feed(&output);
+            self.cursor = cursor;
+        }
+    }
+
     /// Move to `desired`: release/reserve rows, size the PTY to the rows the
     /// shell owns, record the layout for the exit paths, re-sync the cursor
     /// tracker and repaint. Re-sizing to an unchanged size is free: the
     /// kernel only signals the shell when the size differs.
     pub(super) fn set_layout(&mut self, desired: PanelLayout) -> Result<()> {
+        if desired != PanelLayout::Hidden {
+            // Reserving rows already acted on the tracked position.
+            self.startup = None;
+        }
         if self.layout != desired {
             self.transition(desired)?;
         }
@@ -131,7 +178,24 @@ impl Screen {
         self.set_layout(PanelLayout::Hidden)
     }
 
+    // Erases and scrolling can inherit a child background just like printed text.
+    // Avoid ESC 7, which would overwrite the child's saved cursor and style.
+    fn begin_panel_output(&mut self) -> Result<()> {
+        if self.cursor.shell_style().next().is_some() {
+            self.out.write_all(b"\x1b[0m")?;
+        }
+        Ok(())
+    }
+
+    fn restore_shell_style(&mut self) -> Result<()> {
+        for style in self.cursor.shell_style() {
+            self.out.write_all(style)?;
+        }
+        Ok(())
+    }
+
     fn transition(&mut self, desired: PanelLayout) -> Result<()> {
+        self.begin_panel_output()?;
         let (rows, cols) = (self.rows, self.cols);
         let shell_cursor = self.cursor.position();
         if let PanelLayout::Reserved { height } = self.layout {
@@ -150,6 +214,7 @@ impl Screen {
             panel::reserve(&mut self.out, height, rows, cols, shell_cursor)?;
         }
         self.layout = desired;
+        self.restore_shell_style()?;
         Ok(())
     }
 
@@ -193,7 +258,7 @@ impl Screen {
         focus_events: bool,
     ) -> Result<()> {
         if alt_screen {
-            write!(self.out, "{ALT_SCREEN_EXIT}")?;
+            self.write_shell_output(ALT_SCREEN_EXIT.as_bytes());
         }
         if mouse_capture {
             write!(self.out, "{MOUSE_TRACKING_OFF}")?;
@@ -208,7 +273,7 @@ impl Screen {
         Ok(())
     }
 
-    pub(super) fn record_alt_screen(&self, alt_screen: bool) {
+    pub(super) fn record_alt_screen(&mut self, alt_screen: bool) {
         if let Ok(mut restore) = self.restore.lock() {
             restore.alt_screen = alt_screen;
         }
@@ -224,12 +289,15 @@ impl Screen {
         Ok(())
     }
 
-    /// Write shell output through. The cursor tracker follows it unless a
-    /// full-screen child owns the terminal and its cursor.
-    pub(super) fn write_shell_output(&mut self, bytes: &[u8], track_cursor: bool) {
+    pub(super) fn write_shell_output(&mut self, bytes: &[u8]) {
         let _ = self.out.write_all(bytes);
-        if track_cursor {
-            self.cursor.feed(bytes);
+        self.cursor.feed(bytes);
+        if let Some((_, output)) = &mut self.startup {
+            if output.len() + bytes.len() <= MAX_STARTUP_OUTPUT {
+                output.extend_from_slice(bytes);
+            } else {
+                self.startup = None;
+            }
         }
     }
 
@@ -253,6 +321,7 @@ impl Screen {
         if old_reserved {
             panel::restore_full_screen(&mut self.out, new_rows)?;
             if shrinking {
+                self.begin_panel_output()?;
                 let (col, row) = clear_reflowed_panel_after_shrink(
                     &mut self.out,
                     reflowed_panel_rows,
@@ -260,6 +329,7 @@ impl Screen {
                     new_rows,
                     self.cursor.position(),
                 )?;
+                self.restore_shell_style()?;
                 self.cursor.set_size(new_cols, new_rows);
                 self.cursor.set_position(col, row);
                 self.deferred_panel_reflow_rows =
@@ -270,11 +340,10 @@ impl Screen {
             && let Some(reflow_rows) = self.deferred_panel_reflow_rows.take()
         {
             panel::restore_full_screen(&mut self.out, new_rows)?;
+            self.begin_panel_output()?;
             clear_reappeared_panel_rows(&mut self.out, reflow_rows, old_rows, new_rows)?;
-            let (col, row) = self.cursor.position();
-            self.cursor.set_size(new_cols, new_rows);
-            self.cursor
-                .set_position(col, row.saturating_add(new_rows - old_rows));
+            self.cursor.grow(new_cols, new_rows, new_rows - old_rows);
+            self.restore_shell_style()?;
         }
         Ok(())
     }
@@ -304,6 +373,8 @@ impl Screen {
         if self.paint.at.elapsed() < PANEL_MIN_REPAINT_INTERVAL {
             return Ok(true);
         }
+        // The panel resets attributes anyway, so also cover untracked ones.
+        self.out.write_all(b"\x1b[0m")?;
         panel::paint(
             &mut self.out,
             view,
@@ -313,6 +384,7 @@ impl Screen {
             cursor_in_input,
             self.cursor.position(),
         )?;
+        self.restore_shell_style()?;
         self.paint.painted(key);
         Ok(false)
     }
@@ -511,6 +583,8 @@ fn restore_terminal_display(out: &mut impl Write, state: TerminalRestoreState) -
         PanelLayout::Reserved { height } => height,
         PanelLayout::Hidden => 0,
     };
+    // Hiding the panel can restore a still-running child's colors.
+    out.write_all(b"\x1b[0m")?;
     panel::release(out, height, rows)
 }
 

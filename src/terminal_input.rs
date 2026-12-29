@@ -16,6 +16,8 @@ const PASTE_END: &[u8] = b"\x1b[201~";
 pub enum Input {
     Event(Event),
     Reply(Vec<u8>),
+    /// The answer to [`Reader::query_cursor_position`], after its timeout.
+    LateCursorReport((u16, u16)),
 }
 
 pub struct Reader {
@@ -24,6 +26,9 @@ pub struct Reader {
     pending_since: Instant,
     size: (u16, u16),
     second_escape: bool,
+    /// Our own cursor query is unanswered. The terminal replies in order, so
+    /// the next report belongs to it, not to a query from the shell.
+    cursor_report_due: bool,
     /// Original bytes for the last decoded event, retained for PTY forwarding.
     pub event_bytes: Vec<u8>,
     /// Poked by the PTY reader thread whenever shell output arrives, so a
@@ -41,6 +46,7 @@ impl Reader {
             pending_since: Instant::now(),
             size,
             second_escape: false,
+            cursor_report_due: false,
             event_bytes: Vec::new(),
             output_wakeup: None,
             output_wakeup_armed: None,
@@ -125,7 +131,8 @@ impl Reader {
     /// Ask the terminal where its cursor is (DSR 6) and wait up to `timeout`
     /// for the CPR reply. Any keys or other replies that arrive in the
     /// meantime stay buffered for the normal [`Reader::read`] flow. Returns
-    /// zero-based `(col, row)`, or `None` when the terminal did not answer.
+    /// zero-based `(col, row)`, or `None` when the terminal did not answer yet;
+    /// a later answer arrives as [`Input::LateCursorReport`].
     pub fn query_cursor_position(
         &mut self,
         out: &mut impl Write,
@@ -133,6 +140,7 @@ impl Reader {
     ) -> io::Result<Option<(u16, u16)>> {
         out.write_all(b"\x1b[6n")?;
         out.flush()?;
+        self.cursor_report_due = true;
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(position) = self.take_cursor_report() {
@@ -165,6 +173,7 @@ impl Reader {
     fn take_cursor_report(&mut self) -> Option<(u16, u16)> {
         let (range, position) = find_cursor_report(&self.buffer)?;
         self.buffer.drain(range);
+        self.cursor_report_due = false;
         self.paste_search_start = 0;
         Some(position)
     }
@@ -196,6 +205,12 @@ impl Reader {
         })?;
         let bytes: Vec<_> = self.buffer.drain(..length).collect();
         self.event_bytes.clone_from(&bytes);
+        if self.cursor_report_due
+            && let Some((_, position)) = find_cursor_report(&bytes)
+        {
+            self.cursor_report_due = false;
+            return Some(Input::LateCursorReport(position));
+        }
         let parsed = if bytes.starts_with(b"\x1b]")
             || bytes.starts_with(b"\x1bP")
             || bytes.starts_with(b"\x1b_")

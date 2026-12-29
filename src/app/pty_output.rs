@@ -90,7 +90,7 @@ fn signal_output_wakeup(tx: &Option<OutputWakeup>, armed: &AtomicBool) {
 }
 
 /// The marker and mode detectors that watch shell output, plus the tail of a
-/// mode sequence split across reads. That tail is held until it completes
+/// CSI sequence split across reads. That tail is held until it completes
 /// (or the shell exits), never timed out: programs and network links can
 /// pause anywhere inside a sequence, and a panel repaint written in the gap
 /// would splice into it.
@@ -125,7 +125,6 @@ impl OutputSniffer {
             combined.extend_from_slice(&chunk);
             combined
         };
-        let osc_events = self.osc.feed_with_offsets(&bytes);
         let mode_events = self.mode.feed_with_offsets(&bytes);
         let pending_len = self.mode.pending_len(bytes.len());
         let process_len = bytes.len().saturating_sub(pending_len);
@@ -138,7 +137,7 @@ impl OutputSniffer {
         }
         screen.begin_shell_output()?;
         let mut write_pos = 0usize;
-        let mut osc_events = osc_events.into_iter().peekable();
+        let mut osc_events = self.osc.feed_with_offsets(&bytes).into_iter().peekable();
         for ev in &mode_events {
             while let Some(osc_ev) = osc_events.next_if(|osc_ev| osc_ev.end <= ev.start) {
                 handle_osc_event(osc_ev.event, state, screen, shell)?;
@@ -154,7 +153,7 @@ impl OutputSniffer {
             )?;
             write_pos = end;
         }
-        screen.write_shell_output(&bytes[write_pos..], !state.auto_passthrough);
+        screen.write_shell_output(&bytes[write_pos..]);
 
         // OSC 133 markers drive cmdq's command lifecycle. Apply them in byte
         // order relative to mode flips in the same PTY read, so
@@ -167,7 +166,7 @@ impl OutputSniffer {
         Ok(())
     }
 
-    /// The shell exited: write out a mode sequence it never finished.
+    /// The shell exited: write out a sequence it never finished.
     pub(super) fn flush_pending(
         &mut self,
         state: &mut AppState,
@@ -177,7 +176,7 @@ impl OutputSniffer {
             return Ok(());
         }
         screen.begin_shell_output()?;
-        screen.write_shell_output(&self.pending, !state.auto_passthrough);
+        screen.write_shell_output(&self.pending);
         state.running_output_tail.feed(&self.pending);
         self.pending.clear();
         self.mode.reset();
@@ -197,12 +196,11 @@ fn apply_mode_event(
 ) -> Result<()> {
     use mode_detect::Event;
 
-    let track_cursor = !state.auto_passthrough;
     match kind {
         // Leaving the shell's screen: the panel goes before the child's
         // sequence reaches the terminal.
         Event::AltScreenEnter | Event::MouseCaptureEnable => {
-            screen.write_shell_output(before, track_cursor);
+            screen.write_shell_output(before);
             let status = if kind == Event::AltScreenEnter {
                 state.child.alt_screen = true;
                 "alt-screen detected — keys go to the running app"
@@ -211,11 +209,11 @@ fn apply_mode_event(
                 "mouse tracking detected — keys and clicks go to the running app"
             };
             refresh_auto_passthrough_for_child_modes(state, screen, Some(status))?;
-            screen.write_shell_output(sequence, false);
+            screen.write_shell_output(sequence);
         }
         Event::AltScreenExit => {
-            screen.write_shell_output(before, false);
-            screen.write_shell_output(sequence, false);
+            screen.write_shell_output(before);
+            screen.write_shell_output(sequence);
             state.child.alt_screen = false;
             refresh_auto_passthrough_for_child_modes(
                 state,
@@ -224,8 +222,8 @@ fn apply_mode_event(
             )?;
         }
         Event::MouseCaptureDisable => {
-            screen.write_shell_output(before, track_cursor);
-            screen.write_shell_output(sequence, track_cursor);
+            screen.write_shell_output(before);
+            screen.write_shell_output(sequence);
             state.child.mouse_capture = false;
             refresh_auto_passthrough_for_child_modes(
                 state,
@@ -237,8 +235,8 @@ fn apply_mode_event(
         | Event::BracketedPasteDisable
         | Event::FocusEventsEnable
         | Event::FocusEventsDisable => {
-            screen.write_shell_output(before, track_cursor);
-            screen.write_shell_output(sequence, track_cursor);
+            screen.write_shell_output(before);
+            screen.write_shell_output(sequence);
             match kind {
                 Event::BracketedPasteEnable => state.child.bracketed_paste = true,
                 Event::BracketedPasteDisable => {

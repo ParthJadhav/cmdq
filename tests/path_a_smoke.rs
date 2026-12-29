@@ -10,11 +10,17 @@ mod common;
 
 use std::io::{Read, Write};
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 const SHELL_INTEGRATION_BASH: &str = include_str!("../shell/integration.bash");
+
+/// macOS can fail `openpty` with error -6 when two processes claim the same
+/// new terminal. Every test opens one here and another inside cmdq, so only
+/// one test at a time may do so.
+static OPENING_PTYS: Mutex<()> = Mutex::new(());
 
 fn cmdq_binary_path() -> std::path::PathBuf {
     common::cmdq_binary().into()
@@ -40,6 +46,17 @@ impl Harness {
     }
 
     fn spawn_configured(suffix: &str, rows: u16, cols: u16, delay_ms: Option<u64>) -> Self {
+        Self::spawn_terminal(suffix, rows, cols, delay_ms, "")
+    }
+
+    /// `version` is the terminal's `XTERM_VERSION`, or `tmux` or `kitty`.
+    fn spawn_terminal(
+        suffix: &str,
+        rows: u16,
+        cols: u16,
+        delay_ms: Option<u64>,
+        version: &str,
+    ) -> Self {
         let bin = cmdq_binary_path();
         let home = tempfile::Builder::new().prefix(suffix).tempdir().unwrap();
         let tmp = home.path();
@@ -52,6 +69,7 @@ impl Harness {
         )
         .unwrap();
 
+        let opening = OPENING_PTYS.lock().unwrap_or_else(PoisonError::into_inner);
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows,
@@ -65,6 +83,19 @@ impl Harness {
         cmd.arg("--shell");
         cmd.arg("/bin/bash");
         cmd.env("TERM", "xterm-256color");
+        // Apple's Bash otherwise prints a notice above the first prompt.
+        cmd.env("BASH_SILENCE_DEPRECATION_WARNING", "1");
+        cmd.env_remove("TMUX");
+        cmd.env_remove("ALACRITTY_WINDOW_ID");
+        cmd.env_remove("KITTY_WINDOW_ID");
+        cmd.env_remove("XTERM_VERSION");
+        if version == "tmux" {
+            cmd.env("TMUX", "/nonexistent/tmux,1,0");
+        } else if version == "kitty" {
+            cmd.env("KITTY_WINDOW_ID", "1");
+        } else if !version.is_empty() {
+            cmd.env("XTERM_VERSION", version);
+        }
         cmd.env("HOME", tmp);
         if let Some(delay) = delay_ms {
             cmd.env("CMDQ_PANEL_DELAY_MS", delay.to_string());
@@ -74,11 +105,14 @@ impl Harness {
         let child = pair.slave.spawn_command(cmd).unwrap();
         drop(pair.slave);
 
-        let reader = pair.master.try_clone_reader().unwrap();
+        let mut reader = pair.master.try_clone_reader().unwrap();
         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let mut buf = [0u8; 4096];
+        // cmdq prints nothing until the shell's PTY is open.
+        let n = reader.read(&mut buf).unwrap_or(0);
+        drop(opening);
+        tx.send(buf[..n].to_vec()).unwrap();
         std::thread::spawn(move || {
-            let mut reader = reader;
-            let mut buf = [0u8; 4096];
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
                     break;
@@ -1490,4 +1524,559 @@ fn decstbm_was_reset(haystack: &[u8], rows: u16) -> bool {
 
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[test]
+fn panel_repaint_preserves_shell_color_between_writes() {
+    check_repaint_color(r"\033[31m", b"\x1b[31mfirst", true);
+}
+
+#[test]
+fn panel_repaint_respects_cursor_style_restore() {
+    check_repaint_color(r"\0337\033[31m\0338", b"\x1b8first", false);
+    check_repaint_color(r"\033[31m\0337\033[0m\0338", b"\x1b8first", true);
+    check_repaint_color(
+        r"\033[?1048h\033[31m\033[?1048l",
+        b"\x1b[?1048lfirst",
+        false,
+    );
+}
+
+#[test]
+fn panel_repaint_csi_restore_moves_cursor_without_changing_color() {
+    check_repaint_color(r"\033[31m\033[s\033[0m\033[u", b"\x1b[ufirst", false);
+    let repaint =
+        repaint_before_second_write(r"\033[31m\033[3;4H\033[s\033[7;2H\033[u", b"\x1b[ufirst");
+    let restored = repaint.rsplit_once("\x1b[0m").unwrap().1;
+    assert!(restored.contains("\x1b[3;9H"), "{repaint:?}");
+    assert!(restored.contains("\x1b[31m"), "{repaint:?}");
+    check_terminal_color(
+        r"\033[31m\033[s\033[0m\033[u",
+        b"\x1b[ufirst",
+        true,
+        "XTerm(390)",
+    );
+}
+
+#[test]
+fn panel_repaint_never_replays_an_ambiguous_restore() {
+    // Terminals disagree on whether CSI u restores the rendition, and replaying
+    // it would also reset the character set.
+    for (prefix, first) in [
+        (r"\033[0m\033[s\033[31m\033[u", &b"\x1b[ufirst"[..]),
+        (r"\033[31m\0337\033[0m\033[s\0338", &b"\x1b8first"[..]),
+    ] {
+        let repaint = repaint_before_second_write(prefix, first);
+        assert!(!repaint.contains("\x1b[31m"), "{repaint:?}");
+        assert!(!repaint.contains("\x1b[u"), "{repaint:?}");
+    }
+}
+
+#[test]
+fn panel_repaint_tracks_line_moves_during_mouse_capture() {
+    for (movement, position) in [
+        (r"\033[4F", "\x1b[1;6H"),
+        (r"\033[E", "\x1b[6;6H"),
+        (r"\033[0F", "\x1b[4;6H"),
+        // The terminal line discipline adds a carriage return to the newline.
+        (r"\n\033M", "\x1b[5;6H"),
+    ] {
+        let repaint = repaint_before_second_write(
+            &format!(r"\033[H\033[?1000h\033[5;4H{movement}\033[?1000l"),
+            b"first",
+        );
+        assert!(repaint.ends_with(position), "{movement}: {repaint:?}");
+    }
+}
+
+#[test]
+fn panel_repaint_homes_after_origin_mode_during_mouse_capture() {
+    let repaint = repaint_before_second_write(
+        r"\033[H\033[?1000h\033[5;4H\033[?6h\033[?6l\033[?1000l",
+        b"first",
+    );
+    assert!(repaint.ends_with("\x1b[1;6H"), "{repaint:?}");
+}
+
+#[test]
+fn panel_repaint_follows_clipped_lines_during_mouse_capture() {
+    let line = "x".repeat(120);
+    let repaint = repaint_before_second_write(
+        &format!(r"\033[H\033[?1000h\033[?7l{line}\033[?7h\r\033[?1000l"),
+        b"first",
+    );
+    assert!(repaint.ends_with("\x1b[1;6H"), "{repaint:?}");
+}
+
+#[test]
+fn panel_repaint_keeps_cursor_after_repeated_alternate_screen_exit() {
+    let repaint = repaint_before_second_write(
+        r"\033[H\033[?1049h\033[?1049lpanic\nlast\n\033[?1049l",
+        b"first",
+    );
+    assert!(repaint.ends_with("\x1b[3;6H"), "{repaint:?}");
+}
+
+#[test]
+fn panel_repaint_respects_passthrough_style_reset() {
+    check_repaint_color(r"\033[31m\033[?1000h\033[?1000l", b"first", true);
+    check_repaint_color(r"\033[31m\033[?1000h\033[0m\033[?1000l", b"first", false);
+}
+
+fn check_repaint_color(prefix: &str, first: &[u8], red: bool) {
+    check_terminal_color(prefix, first, red, "");
+}
+
+fn check_terminal_color(prefix: &str, first: &[u8], red: bool, version: &str) {
+    let repaint = terminal_repaint(prefix, first, version);
+    assert_eq!(
+        repaint
+            .rsplit_once("\x1b[0m")
+            .unwrap()
+            .1
+            .contains("\x1b[31m"),
+        red,
+        "{repaint:?}"
+    );
+}
+
+#[test]
+fn panel_repaint_ignores_charset_designation_during_mouse_capture() {
+    let repaint = repaint_before_second_write(r"\033[H\033[?1000h\033(B\033[?1000l", b"first");
+    assert!(repaint.ends_with("\x1b[1;6H"), "{repaint:?}");
+
+    let repaint = repaint_before_second_write(
+        r"\033[H\033[?1000h\033[3;4H\033[31m\033(B\033[?1000l",
+        b"first",
+    );
+    let restored = repaint.rsplit_once("\x1b[0m").unwrap().1;
+    assert!(restored.contains("\x1b[3;9H"), "{repaint:?}");
+    assert!(restored.contains("\x1b[31m"), "{repaint:?}");
+}
+
+#[test]
+fn panel_repaint_homes_after_scroll_region_change_during_mouse_capture() {
+    for region in [r"\033[1;30r", r"\033[r", r"\033[2;20r", r"\033[1;999r"] {
+        let repaint = repaint_before_second_write(
+            &format!(r"\033[H\033[?1000h\033[5;4H{region}\033[?1000l"),
+            b"first",
+        );
+        assert!(repaint.ends_with("\x1b[1;6H"), "{region}: {repaint:?}");
+    }
+
+    // A reversed region and a private mode restore must leave the cursor alone.
+    let repaint = repaint_before_second_write(
+        r"\033[H\033[?1000h\033[5;4H\033[9;2r\033[?1r\033[?1000l",
+        b"first",
+    );
+    assert!(repaint.ends_with("\x1b[5;9H"), "{repaint:?}");
+}
+
+#[test]
+fn panel_repaint_restores_cursor_saved_during_mouse_capture() {
+    let repaint = repaint_before_second_write(
+        r"\033[5;1H\0337\033[H\033[?1000h\033[3;4H\033[?1048h\033[7;2H\033[?1000l\033[?1048l",
+        b"\x1b[?1048lfirst",
+    );
+    assert!(repaint.ends_with("\x1b[3;9H"), "{repaint:?}");
+}
+
+fn repaint_before_second_write(prefix: &str, first: &[u8]) -> String {
+    terminal_repaint(prefix, first, "")
+}
+
+fn terminal_repaint(prefix: &str, first: &[u8], version: &str) -> String {
+    let h = Harness::spawn_terminal("shellcolor", 30, 100, Some(150), version);
+    let mut writer = h.writer();
+    let mut output = Vec::new();
+    h.run_after_reserve(
+        &mut writer,
+        &mut output,
+        &format!(r#"printf '{prefix}first'; while [ ! -f "$HOME/resume" ]; do sleep 0.02; done; printf 'second\033[0m'"#),
+    );
+    let timeout = Duration::from_secs(5);
+    assert!(h.wait_for(&mut output, timeout, |s| contains(s, first)));
+    let start = output.len();
+    writer.write_all(b"draft").unwrap();
+    writer.flush().unwrap();
+    assert!(h.wait_for(&mut output, timeout, |s| contains(&s[start..], b"draft")));
+    std::fs::write(h.home.path().join("resume"), b"").unwrap();
+    assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"second\x1b[0m")));
+    let end = find_bytes(&output, b"second\x1b[0m").unwrap();
+    let repaint = String::from_utf8_lossy(&output[start..end]);
+    h.shutdown();
+    repaint.into_owned()
+}
+
+#[test]
+fn panel_repaint_respects_terminal_reset() {
+    check_repaint_color(r"\033[32m\033[999;0;31m", b"\x1b[999;0;31mfirst", true);
+    check_repaint_color(r"\033[31m\033[999;0m", b"\x1b[999;0mfirst", false);
+    check_repaint_color(r"\033[31m\033[!p", b"\x1b[!pfirst", false);
+    check_repaint_color(r"\033[31m\033c", b"\x1bcfirst", false);
+}
+
+#[test]
+fn panel_help_clears_rows_without_shell_background() {
+    let h = Harness::spawn_configured("helpcolor", 30, 100, Some(150));
+    let mut writer = h.writer();
+    let mut output = Vec::new();
+    h.run_after_reserve(
+        &mut writer,
+        &mut output,
+        r#"printf '\033[41mfirst'; while [ ! -f "$HOME/resume" ]; do sleep 0.02; done; printf 'second\033[0m'"#,
+    );
+    let timeout = Duration::from_secs(5);
+    assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"\x1b[41mfirst")));
+    writer.write_all(b"\x1bOP").unwrap();
+    writer.flush().unwrap();
+    assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"close help")));
+    let start = output.len();
+    writer.write_all(b"\x1bOP").unwrap();
+    writer.flush().unwrap();
+    assert!(h.wait_for(&mut output, timeout, |s| contains(
+        &s[start..],
+        b"Type above"
+    )));
+    std::fs::write(h.home.path().join("resume"), b"").unwrap();
+    assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"second\x1b[0m")));
+    h.shutdown();
+    let end = find_bytes(&output, b"second\x1b[0m").unwrap();
+    let stream = String::from_utf8_lossy(&output[..end]);
+    let mut background = false;
+    let mut erased = 0;
+    for seq in stream.split("\x1b[").skip(1) {
+        if seq.starts_with("41m") {
+            background = true;
+        } else if seq.starts_with("0m") || seq.starts_with("49m") {
+            background = false;
+        } else if seq.starts_with("2K") {
+            assert!(!background, "panel erased with shell background");
+            erased += 1;
+        }
+    }
+    assert!(erased >= 21);
+    assert!(background, "shell background was not restored");
+}
+
+#[test]
+fn help_releases_clean_rows_when_mouse_capture_starts() {
+    let h = Harness::spawn_configured("helpmouse", 30, 100, Some(150));
+    let mut writer = h.writer();
+    let mut output = Vec::new();
+    // Keep Bash out of prompt input mode until cmdq processes mouse capture.
+    // Otherwise the prompt's termios change can release Help before the printf.
+    h.run_after_reserve(
+        &mut writer,
+        &mut output,
+        r#"while [ ! -f "$HOME/resume" ]; do sleep 0.02; done
+           printf '\033[41mactive\033[?1000h\033[?1000l\033[0m'
+           while [ ! -f "$HOME/finish" ]; do sleep 0.02; done"#,
+    );
+    let timeout = Duration::from_secs(5);
+    writer.write_all(b"\x1bOP").unwrap();
+    writer.flush().unwrap();
+    assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"close help")));
+
+    // Mouse capture closes Help before a normal repaint can reset the color.
+    std::fs::write(h.home.path().join("resume"), b"").unwrap();
+    assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"\x1b[?1000h")));
+    std::fs::write(h.home.path().join("finish"), b"").unwrap();
+    h.shutdown();
+    let start = find_bytes(&output, b"\x1b[41mactive").unwrap();
+    let mouse_on = find_bytes(&output, b"\x1b[?1000h").unwrap();
+    let release = &output[start..mouse_on];
+    let erase = find_bytes(release, b"\x1b[2K").expect("Help must clear before mouse capture");
+    assert!(
+        contains(&release[..erase], b"\x1b[0m") || contains(&release[..erase], b"\x1b[49m"),
+        "Help rows erased with the child's red background"
+    );
+}
+
+/// A busy terminal can answer the startup cursor query after cmdq stopped
+/// waiting. The rows above the panel must not scroll away because of it.
+#[test]
+fn late_cursor_report_keeps_the_command_line_in_place() {
+    let h = Harness::spawn_configured("latecursor", 30, 100, Some(150));
+    let mut writer = h.writer();
+    let mut output = Vec::new();
+    let timeout = Duration::from_secs(5);
+    assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"\x1b[6n")));
+    std::thread::sleep(Duration::from_millis(400));
+    writer.write_all(b"\x1b[1;1R").unwrap();
+    writer.flush().unwrap();
+    h.run_after_reserve(
+        &mut writer,
+        &mut output,
+        r#"while [ ! -f "$HOME/resume" ]; do sleep 0.02; done
+           printf 'active\033[?1000h\033[?1000l'
+           while [ ! -f "$HOME/finish" ]; do sleep 0.02; done"#,
+    );
+    writer.write_all(b"\x1bOP").unwrap();
+    writer.flush().unwrap();
+    assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"close help")));
+    std::fs::write(h.home.path().join("resume"), b"").unwrap();
+    assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"\x1b[?1000l")));
+    std::fs::write(h.home.path().join("finish"), b"").unwrap();
+    h.shutdown();
+
+    let stream = String::from_utf8_lossy(&output);
+    assert!(
+        !stream.contains("\x1b[30;1H\n"),
+        "opening the panel scrolled the command away: {stream:?}"
+    );
+    assert!(
+        stream.contains("\x1b[2;1Hactive"),
+        "output left the row below its command: {stream:?}"
+    );
+    assert!(
+        !stream.contains(";1R"),
+        "the shell received cmdq's own cursor report: {stream:?}"
+    );
+}
+
+#[test]
+fn confirmed_quit_resets_background_after_hiding_panel() {
+    let h = Harness::spawn_configured("quitcolor", 30, 100, Some(150));
+    let mut writer = h.writer();
+    let mut output = Vec::new();
+    h.run_after_reserve(
+        &mut writer,
+        &mut output,
+        r"printf '\033[41mactive'; sleep 10",
+    );
+    let timeout = Duration::from_secs(5);
+    assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"\x1b[41mactive")));
+    writer.write_all(b"\x04").unwrap();
+    writer.flush().unwrap();
+    assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"Quit (press again)")));
+    let start = output.len();
+    writer.write_all(b"\x04").unwrap();
+    writer.flush().unwrap();
+    assert!(h.wait_for(&mut output, timeout, |s| contains(
+        &s[start..],
+        b"\x1b[?2004l"
+    )));
+    h.shutdown();
+    let tail = String::from_utf8_lossy(&output[start..]);
+    assert!(
+        tail.rsplit("\x1b[41m").next().unwrap().contains("\x1b[0m"),
+        "{tail:?}"
+    );
+}
+
+#[test]
+fn panel_repaint_respects_controls_inside_sgr() {
+    check_repaint_color(r"\033[31m\033[0\007m", b"\x1b[0\x07mfirst", false);
+    check_repaint_color(r"\033[3\0071m", b"\x1b[3\x071mfirst", true);
+}
+
+#[test]
+fn panel_repaint_distinguishes_alternate_screen_styles() {
+    for mode in [47, 1047, 1049] {
+        check_repaint_color(
+            &format!(r"\033[31m\033[?{mode}h\033[0m\033[?{mode}l"),
+            b"first",
+            mode == 1049,
+        );
+    }
+}
+
+#[test]
+fn panel_repaint_respects_popped_rendition() {
+    check_terminal_color(
+        r"\033[#{\033[31m\033[#}",
+        b"\x1b[#}first",
+        false,
+        "XTerm(390)",
+    );
+    check_terminal_color(
+        r"\033[31m\033[#{\033[0m\033[#}",
+        b"\x1b[#}first",
+        true,
+        "XTerm(390)",
+    );
+}
+
+#[test]
+fn panel_repaint_never_replays_an_ambiguous_pop() {
+    // An xterm that is too old or reached over SSH may or may not pop.
+    for version in ["", "XTerm(379)"] {
+        for (prefix, red) in [
+            (r"\033[31m\033[#{\033[0m\033[#}", false),
+            (r"\033[#{\033[31m\033[#}", false),
+            (r"\033[31m\033[#{\033[1m\033[#}", true),
+        ] {
+            check_terminal_color(prefix, b"\x1b[#}first", red, version);
+        }
+    }
+}
+
+#[test]
+fn panel_repaint_ignores_escapes_inside_kitty_titles() {
+    let repaint = terminal_repaint(
+        r"\033[H\033]0;\033[31mfoo\007",
+        b"\x1b[31mfoo\x07first",
+        "kitty",
+    );
+    let restored = repaint.rsplit_once("\x1b[0m").unwrap().1;
+    assert!(restored.ends_with("\x1b[1;6H"), "{repaint:?}");
+    assert!(!restored.contains("\x1b[31m"), "{repaint:?}");
+}
+
+#[test]
+fn panel_repaint_keeps_saved_rendition_per_buffer() {
+    check_repaint_color(
+        r"\0337\033[?47h\033[31m\0337\033[0m\033[?47l\0338",
+        b"\x1b8first",
+        false,
+    );
+    check_repaint_color(
+        r"\033[31m\0337\033[?1047h\033[0m\0337\033[?1047l\0338",
+        b"\x1b8first",
+        true,
+    );
+}
+
+#[test]
+fn panel_repaint_preserves_split_sgr_reset() {
+    let h = Harness::spawn_configured("splitcolor", 30, 100, Some(150));
+    let mut writer = h.writer();
+    let mut output = Vec::new();
+    h.run_after_reserve(
+        &mut writer,
+        &mut output,
+        r#"printf '\033[31mfirst\033[0'; while [ ! -f "$HOME/resume" ]; do sleep 0.02; done; printf 'msecond\033[0m'"#,
+    );
+    let timeout = Duration::from_secs(5);
+    assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"\x1b[31mfirst")));
+    let start = output.len();
+    writer.write_all(b"draft").unwrap();
+    writer.flush().unwrap();
+    assert!(h.wait_for(&mut output, timeout, |s| contains(&s[start..], b"draft")));
+    std::fs::write(h.home.path().join("resume"), b"").unwrap();
+    assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"second\x1b[0m")));
+    h.shutdown();
+    assert!(contains(&output[start..], b"\x1b[0msecond"));
+}
+
+#[test]
+fn panel_repaint_1049_replaces_normal_cursor_save() {
+    check_repaint_color(
+        r"\033[31m\0337\033[0m\033[?1049h\033[?1049l\0338",
+        b"\x1b8first",
+        false,
+    );
+    check_repaint_color(
+        r"\033[0m\0337\033[31m\033[?1049h\033[?1049l\033[0m\0338",
+        b"\x1b8first",
+        true,
+    );
+}
+
+#[test]
+fn panel_repaint_handles_embedded_control_in_1049() {
+    check_repaint_color(r"\033[?10\00049h\033[31m\033[?1049l", b"first", false);
+    check_repaint_color(r"\033[31m\033[?10\00049h\033[0m\033[?1049l", b"first", true);
+}
+
+#[test]
+fn panel_repaint_handles_zero_padded_1049() {
+    check_repaint_color(r"\033[?01049h\033[31m\033[?01049l", b"first", false);
+    check_repaint_color(r"\033[31m\033[?01049h\033[0m\033[?01049l", b"first", true);
+}
+
+#[test]
+fn panel_repaint_tracks_alternate_saves_during_1049() {
+    for (old, new) in [(31, 0), (0, 31)] {
+        check_repaint_color(
+            &format!(
+                r"\033[?47h\033[{old}m\0337\033[0m\033[?47l\033[?1049h\033[{new}m\0337\033[?1049l\033[?47h\0338\033[?47l"
+            ),
+            b"first",
+            new == 31,
+        );
+    }
+}
+
+#[test]
+fn panel_repaint_uses_alternate_exit_mode_for_restore() {
+    for (normal, alternate) in [(31, 0), (0, 31)] {
+        check_repaint_color(
+            &format!(r"\033[{normal}m\033[?1049h\033[{alternate}m\033[?47l"),
+            b"first",
+            alternate == 31,
+        );
+    }
+}
+
+#[test]
+fn panel_repaint_saves_in_private_mode_order() {
+    for (modes, red) in [("1048;47", false), ("47;1048", true)] {
+        check_repaint_color(
+            &format!(r"\033[31m\0337\033[0m\033[?{modes}h\033[?47l\0338"),
+            b"\x1b8first",
+            red,
+        );
+    }
+}
+
+/// Growing after an extreme shrink pulls scrollback in above the shell. Its
+/// cursor moves down with it, also while a full-screen program hides it.
+#[test]
+fn growing_under_a_full_screen_program_moves_the_shell_cursor() {
+    for (version, mode) in [("", 1049), ("tmux", 1049), ("", 47)] {
+        let h = Harness::spawn_terminal("altgrow", 30, 100, Some(150), version);
+        let mut writer = h.writer();
+        let mut output = Vec::new();
+        h.run_after_reserve(
+            &mut writer,
+            &mut output,
+            &format!(
+                r#"wait_for() {{ while [ ! -f "$HOME/$1" ]; do sleep 0.02; done; }}
+                printf '\033[Hfirst'; wait_for enter
+                printf '\033[?{mode}h\033[3;3Hfull'; wait_for leave
+                printf '\033[?{mode}lsecond'; wait_for finish"#
+            ),
+        );
+        let timeout = Duration::from_secs(5);
+        let resize = |rows, cols| {
+            h.master
+                .resize(PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .unwrap();
+        };
+        let signal = |name| std::fs::write(h.home.path().join(name), b"").unwrap();
+        assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"\x1b[Hfirst")));
+
+        let start = output.len();
+        resize(6, 40);
+        assert!(h.wait_for(&mut output, timeout, |s| contains(
+            &s[start..],
+            b"\x1b[1;6r"
+        )));
+        signal("enter");
+        assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"full")));
+
+        let start = output.len();
+        resize(30, 100);
+        assert!(h.wait_for(&mut output, timeout, |s| contains(
+            &s[start..],
+            b"\x1b[1;30r"
+        )));
+        signal("leave");
+        assert!(h.wait_for(&mut output, timeout, |s| contains(s, b"second")));
+        h.shutdown();
+
+        let end = find_bytes(&output, b"second").unwrap();
+        let resumed = String::from_utf8_lossy(&output[start..end]);
+        assert!(
+            resumed.ends_with("\x1b[25;6H"),
+            "{version} {mode}: {resumed:?}"
+        );
+    }
 }

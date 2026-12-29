@@ -3284,3 +3284,458 @@ fn running_an_idle_draft_captures_immediate_followup_typing() {
     assert_eq!(&*buf.lock().unwrap(), b"sleep 2\n");
     assert_eq!(s.editor.buffer, "e");
 }
+
+#[test]
+fn terminal_reset_anchors_following_output_at_home() {
+    let mut cursor = crate::cursor_tracker::CursorTracker::new(80, 10);
+    cursor.feed(b"\x1b[4;7H\x1bcfirst");
+    assert_eq!(cursor.position(), (5, 0));
+}
+
+#[test]
+fn unknown_sgr_codes_allow_following_resets_and_colors() {
+    let mut cursor = crate::cursor_tracker::CursorTracker::new(80, 10);
+    cursor.feed(b"\x1b[31m\x1b[999;0mfirst");
+    assert_eq!(cursor.shell_style().next(), None);
+    cursor.feed(b"\x1b[999;32msecond");
+    assert_eq!(cursor.shell_style().collect::<Vec<_>>(), [b"\x1b[32m"]);
+}
+
+#[test]
+fn private_cursor_restore_recovers_position_and_rendition() {
+    let mut cursor = crate::cursor_tracker::CursorTracker::new(80, 10);
+    cursor.feed(b"\x1b[3;4H\x1b[?1048h\x1b[31m\x1b[H");
+    cursor.feed(b"\x1b[?1048lfirst");
+    assert_eq!(cursor.shell_style().next(), None);
+    assert_eq!(cursor.position(), (8, 2));
+    cursor.feed(b"\x1b[32m\x1b[?1048h\x1b[0m\x1b[?1048l");
+    assert_eq!(cursor.shell_style().collect::<Vec<_>>(), [b"\x1b[32m"]);
+}
+
+#[test]
+fn padded_color_selectors_preserve_trailing_style_reset() {
+    for color in ["38;05;196", "48;02;255;0;0", "58;005;42"] {
+        let mut cursor = crate::cursor_tracker::CursorTracker::new(80, 10);
+        cursor.feed(format!("\x1b[31m\x1b[{color};0mfirst").as_bytes());
+        assert_eq!(cursor.shell_style().next(), None, "{color}");
+    }
+}
+
+#[test]
+fn long_sgr_keeps_trailing_resets_and_colors() {
+    let mut cursor = crate::cursor_tracker::CursorTracker::new(80, 10);
+    cursor.feed(format!("\x1b[{}31", "0".repeat(62)).as_bytes());
+    cursor.feed(b";0mfirst");
+    assert_eq!(cursor.shell_style().next(), None);
+    cursor.feed(format!("\x1b[{}32m", "31;".repeat(24)).as_bytes());
+    assert_eq!(cursor.shell_style().collect::<Vec<_>>(), [b"\x1b[32m"]);
+}
+
+#[test]
+fn csi_restore_recovers_position_and_rendition() {
+    let mut cursor = crate::cursor_tracker::CursorTracker::new(80, 10);
+    cursor.feed(b"\x1b[3;4H\x1b[s\x1b[31m\x1b[H\x1b[ufirst");
+    assert_eq!(cursor.shell_style().next(), None);
+    assert_eq!(cursor.position(), (8, 2));
+    cursor.feed(b"\x1b[32m\x1b[s\x1b[0m\x1b[u");
+    assert_eq!(cursor.shell_style().collect::<Vec<_>>(), [b"\x1b[32m"]);
+}
+
+#[test]
+fn nul_inside_csi_preserves_colors_and_resets() {
+    let mut cursor = crate::cursor_tracker::CursorTracker::new(80, 10);
+    cursor.feed(b"\x1b[31m\x1b[0\x00mfirst");
+    assert_eq!(cursor.shell_style().next(), None);
+    cursor.feed(b"\x1b[3\x002msecond");
+    assert_eq!(cursor.shell_style().collect::<Vec<_>>(), [b"\x1b[32m"]);
+}
+
+#[test]
+fn shell_escape_controls_keep_cursor_and_color_in_sync() {
+    let mut cursor = crate::cursor_tracker::CursorTracker::new(80, 10);
+    cursor.feed(b"\x1b[31m\x1b");
+    cursor.feed(b"\x00[0mfirst");
+    assert_eq!(cursor.shell_style().next(), None);
+    assert_eq!(cursor.position(), (5, 9));
+    cursor.feed(b"\x1b\x07[32msecond");
+    assert_eq!(cursor.shell_style().collect::<Vec<_>>(), [b"\x1b[32m"]);
+    assert_eq!(cursor.position(), (11, 9));
+}
+
+#[test]
+fn shell_escape_cancellation_resumes_after_control_strings() {
+    for string in ["\x1b]0;title", "\x1bPdata", "\x1b_hidden"] {
+        for cancel in [0x18, 0x1a] {
+            let mut cursor = crate::cursor_tracker::CursorTracker::new(80, 10);
+            cursor.feed(b"\x1b[31m");
+            cursor.feed(string.as_bytes());
+            cursor.feed(&[cancel]);
+            cursor.feed(b"\x1b[0mfirst");
+            assert_eq!(cursor.shell_style().next(), None);
+            assert_eq!(cursor.position(), (5, 9));
+            cursor.feed(b"\x1b[32msecond");
+            assert_eq!(cursor.shell_style().collect::<Vec<_>>(), [b"\x1b[32m"]);
+        }
+    }
+}
+
+#[test]
+fn nested_rendition_pops_restore_only_selected_colors() {
+    let mut cursor =
+        crate::cursor_tracker::CursorTracker::new(80, 10).with_xterm_version("XTerm(390)");
+    cursor.feed(b"\x1b[31;44m\x1b[30#");
+    cursor.feed(b"{\x1b[32;45m\x1b[#p\x1b[0m\x1b[#q");
+    assert_eq!(
+        cursor.shell_style().collect::<Vec<_>>(),
+        [b"\x1b[32m", b"\x1b[45m"]
+    );
+    cursor.feed(b"\x1b[#}\x1b[#}");
+    assert_eq!(
+        cursor.shell_style().collect::<Vec<_>>(),
+        [b"\x1b[45m", b"\x1b[31m"]
+    );
+}
+
+#[test]
+fn selective_pop_keeps_cancelled_attributes_off() {
+    for (attribute, reset) in [
+        (1, 22),
+        (2, 22),
+        (3, 23),
+        (4, 24),
+        (5, 25),
+        (7, 27),
+        (8, 28),
+        (9, 29),
+        (21, 24),
+    ] {
+        let mut cursor =
+            crate::cursor_tracker::CursorTracker::new(80, 10).with_xterm_version("XTerm(390)");
+        cursor.feed(
+            format!("\x1b[{attribute};{reset}m\x1b[{attribute}#{{\x1b[0m\x1b[#}}first").as_bytes(),
+        );
+        assert_eq!(cursor.shell_style().next(), None, "attribute {attribute}");
+    }
+}
+
+fn terminal_cursor() -> crate::cursor_tracker::CursorTracker {
+    crate::cursor_tracker::CursorTracker::new(100, 30).with_xterm_version("")
+}
+
+#[test]
+fn oversized_scroll_region_homes_the_cursor() {
+    for (region, position) in [("1;999", (0, 0)), ("40;999", (3, 4))] {
+        let mut cursor = terminal_cursor();
+        cursor.feed(format!("\x1b[5;4H\x1b[{region}r").as_bytes());
+        assert_eq!(cursor.position(), position, "{region}");
+    }
+}
+
+#[test]
+fn escape_line_moves_and_back_tabs_are_followed() {
+    for (movement, position) in [
+        ("\n\x1bM", (3, 4)),
+        ("\x1bD", (3, 5)),
+        ("\x1bE", (0, 5)),
+        ("\t\x1b[Z", (0, 4)),
+        ("\t\t\x1b[Z", (8, 4)),
+        ("\t\t\x1b[9Z", (0, 4)),
+        ("\x1b[20`", (19, 4)),
+    ] {
+        let mut cursor = terminal_cursor();
+        cursor.feed(format!("\x1b[5;4H{movement}").as_bytes());
+        assert_eq!(cursor.position(), position, "{movement:?}");
+    }
+}
+
+#[test]
+fn line_moves_stop_at_the_scroll_region() {
+    for (row, movement, end) in [
+        (6, "\n", 6),
+        (6, "\x1bD", 6),
+        (6, "\x1b[9B", 6),
+        (3, "\x1bM", 3),
+        (3, "\x1b[9A", 3),
+        (2, "\x1bM", 1),
+        (7, "\n", 8),
+        (30, "\n", 30),
+    ] {
+        let mut cursor = terminal_cursor();
+        cursor.feed(format!("\x1b[3;6r\x1b[{row};1H{movement}").as_bytes());
+        assert_eq!(cursor.position(), (0, end - 1), "{row} {movement:?}");
+    }
+
+    let mut cursor = terminal_cursor();
+    cursor.feed(b"\x1b[3;6r\x1b[5;1H");
+    cursor.feed(&[b'x'; 350]);
+    assert_eq!(cursor.position(), (50, 5));
+}
+
+#[test]
+fn ambiguous_cursor_restore_replays_only_certain_colors() {
+    let red: &[&[u8]] = &[b"\x1b[31m"];
+    for (sequence, expected) in [
+        // One slot replaces red, separate slots keep it.
+        ("\x1b[31m\x1b7\x1b[0m\x1b[s\x1b8", &[][..]),
+        ("\x1b7\x1b[31m\x1b[s\x1b8", &[]),
+        ("\x1b[31m\x1b7\x1b[1m\x1b[s\x1b8", red),
+        // Terminals disagree on whether CSI u restores the rendition.
+        ("\x1b[s\x1b[31m\x1b[u", &[]),
+        ("\x1b[31m\x1b[s\x1b[0m\x1b[u", &[]),
+        ("\x1b[31m\x1b[s\x1b[1m\x1b[u", red),
+        // The child's restore itself is never replayed.
+        ("\x1b[s\x1b[u\x1b(0", &[]),
+    ] {
+        let mut cursor = terminal_cursor();
+        cursor.feed(sequence.as_bytes());
+        assert_eq!(
+            cursor.shell_style().collect::<Vec<_>>(),
+            expected,
+            "{sequence:?}"
+        );
+    }
+}
+
+#[test]
+fn tmux_keeps_the_1049_cursor_apart_from_the_saved_cursor() {
+    let sequence = b"\x1b[5;1H\x1b[31m\x1b7\x1b[10;1H\x1b[32m\x1b[?1049h\x1b[H\x1b[0m\x1b[?1049l";
+    for (term, in_tmux, row, color) in [
+        ("tmux-256color", false, 4, b"\x1b[31m"),
+        ("screen", false, 4, b"\x1b[31m"),
+        ("xterm-256color", true, 4, b"\x1b[31m"),
+        ("xterm-256color", false, 9, b"\x1b[32m"),
+    ] {
+        let mut cursor = terminal_cursor().with_multiplexer(term, in_tmux);
+        cursor.feed(sequence);
+        assert_eq!(cursor.position(), (0, 9), "{term}");
+        assert_eq!(cursor.shell_style().collect::<Vec<_>>(), [b"\x1b[32m"]);
+        cursor.feed(b"\x1b8");
+        assert_eq!(cursor.position(), (0, row), "{term}");
+        assert_eq!(cursor.shell_style().collect::<Vec<_>>(), [color]);
+    }
+}
+
+#[test]
+fn tmux_shares_one_saved_cursor_between_buffers() {
+    let mut cursor = terminal_cursor().with_multiplexer("tmux-256color", false);
+    cursor.feed(b"\x1b[5;1H\x1b7\x1b[?1049h\x1b[7;3H\x1b[31m\x1b7\x1b[?1049l\x1b8");
+    assert_eq!(cursor.position(), (2, 6));
+    assert_eq!(cursor.shell_style().collect::<Vec<_>>(), [b"\x1b[31m"]);
+}
+
+#[test]
+fn repeated_1049_exit_leaves_the_shell_cursor_alone() {
+    let red = b"\x1b[31m\x1b[5;1H\x1b[?1049h\x1b[?1049l\x1b[0mfirst\r\nlast\r\n\x1b[?1049l";
+    // xterm and tmux restore even outside the alternate screen. Others ignore
+    // it, so a terminal we cannot identify must not move or gain a color.
+    for (version, term, in_tmux, row, restored) in [
+        ("", "xterm-256color", false, 6, false),
+        ("", "alacritty", false, 6, false),
+        ("", "screen", false, 6, false),
+        ("XTerm(390)", "xterm-256color", false, 4, true),
+        ("", "tmux-256color", false, 4, true),
+        ("", "screen", true, 4, true),
+    ] {
+        let mut cursor = crate::cursor_tracker::CursorTracker::new(100, 30)
+            .with_xterm_version(version)
+            .with_multiplexer(term, in_tmux);
+        cursor.feed(red);
+        assert_eq!(cursor.position(), (0, row), "{version} {term}");
+        assert_eq!(cursor.shell_style().next().is_some(), restored, "{term}");
+    }
+}
+
+#[test]
+fn private_cursor_save_is_ignored_where_alacritty_ignores_it() {
+    let sequence = b"\x1b[5;1H\x1b[31m\x1b[?1048h\x1b[0m\x1b[10;1H\x1b[?1048lfirst";
+    for (term, row) in [("xterm-256color", 4), ("alacritty", 9)] {
+        let mut cursor = terminal_cursor().with_multiplexer(term, false);
+        cursor.feed(sequence);
+        assert_eq!(cursor.position(), (5, row), "{term}");
+        assert_eq!(cursor.shell_style().next(), None, "{term}");
+    }
+}
+
+#[test]
+fn origin_mode_homes_and_offsets_the_cursor() {
+    for (sequence, position) in [
+        ("\x1b[?6h\x1b[?6l", (0, 0)),
+        ("\x1b[3;6r\x1b[?6h", (0, 2)),
+        ("\x1b[3;6r\x1b[?6h\x1b[2;4H", (3, 3)),
+        ("\x1b[3;6r\x1b[?6h\x1b[20d", (0, 5)),
+        ("\x1b[3;6r\x1b[?6h\x1b[4;7r", (0, 3)),
+        ("\x1b[3;6r\x1b[?6h\x1b7\x1b[?6l\x1b8\x1b[2H", (0, 3)),
+        ("\x1b[3;6r\x1b[?6h\x1b[!p\x1b[2H", (0, 1)),
+        ("\x1b[3;6r\x1b[?6h\x1b[?6l\x1b[2H", (0, 1)),
+    ] {
+        let mut cursor = terminal_cursor();
+        cursor.feed(format!("\x1b[5;4H{sequence}").as_bytes());
+        assert_eq!(cursor.position(), position, "{sequence:?}");
+    }
+}
+
+#[test]
+fn tabs_repeats_and_alignment_move_the_cursor() {
+    for (movement, position) in [
+        ("\x1b[I", (8, 4)),
+        ("\x1b[2I", (16, 4)),
+        ("\x1b[99I", (99, 4)),
+        ("\x1b[3a", (6, 4)),
+        ("\x1b[3e", (3, 7)),
+        ("x\x1b[3b", (7, 4)),
+        ("漢\x1b[3b", (11, 4)),
+        ("x\x1b[100b", (4, 5)),
+        ("\x1b#8", (0, 0)),
+        ("\x1b#6", (3, 4)),
+        ("\x1b(8", (3, 4)),
+    ] {
+        let mut cursor = terminal_cursor();
+        cursor.feed(format!("\x1b[5;4H{movement}").as_bytes());
+        assert_eq!(cursor.position(), position, "{movement:?}");
+    }
+}
+
+#[test]
+fn multiplexer_passthrough_never_moves_or_colors_the_shell() {
+    for (term, in_tmux) in [
+        ("tmux-256color", false),
+        ("xterm-256color", true),
+        ("screen", false),
+    ] {
+        for payload in [
+            "\x1bPtmux;\x1b\x1b[5;4H\x1b\x1b[31m\x1b\\",
+            // Neither multiplexer lets CAN or SUB cancel the payload.
+            "\x1bPtmux;\x18\x1b[5;4H\x1a\x1b[31m\x1b\\",
+        ] {
+            let mut cursor = terminal_cursor().with_multiplexer(term, in_tmux);
+            cursor.feed(format!("\x1b[H{payload}first").as_bytes());
+            assert_eq!(cursor.position(), (5, 0), "{term} {payload:?}");
+            assert_eq!(cursor.shell_style().next(), None, "{term} {payload:?}");
+        }
+    }
+}
+
+#[test]
+fn tmux_passthrough_ends_only_at_an_undoubled_terminator() {
+    for (payload, position) in [
+        // A nested string arrives with its own terminator's ESC doubled.
+        ("\x1bPtmux;\x1b\x1bPq\x1b\x1b\\hidden\x1b\\", (5, 0)),
+        // Before the payload starts, ESC still cancels the string.
+        ("\x1bP\x1b[5;4H", (8, 4)),
+    ] {
+        let mut cursor = terminal_cursor().with_multiplexer("tmux-256color", false);
+        cursor.feed(format!("\x1b[H{payload}first").as_bytes());
+        assert_eq!(cursor.position(), position, "{payload:?}");
+    }
+}
+
+#[test]
+fn multiplexer_window_titles_do_not_move_the_cursor() {
+    for term in ["tmux-256color", "screen"] {
+        let mut cursor = terminal_cursor().with_multiplexer(term, false);
+        cursor.feed(b"\x1b[H\x1bktitle\x1b\\first");
+        assert_eq!(cursor.position(), (5, 0), "{term}");
+    }
+    // screen reads a stray escape inside a title as part of it.
+    let mut cursor = terminal_cursor().with_multiplexer("screen", false);
+    cursor.feed(b"\x1b[H\x1b]0;a\x1b[5;4Hb\x07first");
+    assert_eq!(cursor.position(), (5, 0));
+}
+
+#[test]
+fn kitty_strings_end_only_at_a_terminator() {
+    for string in [
+        "\x1b]0;a\x1b[5;4H\x1b[31mb\x07",
+        "\x1b]0;a\x1b[31mb\x1b\\",
+        "\x1b]0;a\x1b\x07",
+        "\x1bPa\x1b[31mb\x1b\\",
+        "\x1b_a\x1b[31mb\x1b\x1b\\",
+        "\x1b_a\x18\x1b[31mb\x07",
+    ] {
+        let mut cursor = terminal_cursor().with_multiplexer("xterm-kitty", false);
+        cursor.feed(format!("\x1b[H{string}first").as_bytes());
+        assert_eq!(cursor.position(), (5, 0), "{string:?}");
+        assert_eq!(cursor.shell_style().next(), None, "{string:?}");
+    }
+}
+
+#[test]
+fn uncertain_rendition_pops_keep_only_certain_colors() {
+    let red: &[&[u8]] = &[b"\x1b[31m"];
+    for (sequence, term, expected) in [
+        ("\x1b[#{\x1b[31m\x1b[#}", "xterm-256color", &[][..]),
+        ("\x1b[31m\x1b[#{\x1b[0m\x1b[#}", "xterm-256color", &[]),
+        ("\x1b[31m\x1b[#{\x1b[1m\x1b[#}", "xterm-256color", red),
+        ("\x1b[31m\x1b[#p\x1b[32m\x1b[#q", "xterm-256color", &[]),
+        // A selective pop leaves the other attributes alone everywhere.
+        ("\x1b[31#{\x1b[31;44m\x1b[#}", "xterm-256color", red),
+        // Nothing was pushed, so there is nothing to disagree about.
+        ("\x1b[31m\x1b[#}", "xterm-256color", red),
+        // These are known to ignore the stack.
+        ("\x1b[#{\x1b[31m\x1b[#}", "alacritty", red),
+        ("\x1b[#{\x1b[31m\x1b[#}", "tmux-256color", red),
+        ("\x1b[#{\x1b[31m\x1b[#}", "screen", red),
+    ] {
+        let mut cursor = terminal_cursor().with_multiplexer(term, false);
+        cursor.feed(sequence.as_bytes());
+        assert_eq!(
+            cursor.shell_style().collect::<Vec<_>>(),
+            expected,
+            "{term} {sequence:?}"
+        );
+    }
+}
+
+#[test]
+fn tmux_repeats_only_directly_after_a_character() {
+    for (sequence, col) in [
+        ("x\x1b[3b", 4),
+        ("x\r\x1b[3b", 0),
+        ("x\x18\x1b[3b", 1),
+        ("x\x1b[0m\x1b[3b", 1),
+        ("x\x1b(B\x1b[3b", 1),
+        ("x\x1b[3b\x1b[3b", 4),
+        // A title ended by BEL keeps the character, one ended by ESC \ does not.
+        ("x\x1b]0;title\x07\x1b[3b", 4),
+        ("x\x1b]0;title\x1b\\\x1b[3b", 1),
+    ] {
+        let mut cursor = terminal_cursor().with_multiplexer("tmux-256color", false);
+        cursor.feed(format!("\x1b[H{sequence}").as_bytes());
+        assert_eq!(cursor.position(), (col, 0), "{sequence:?}");
+    }
+}
+
+#[test]
+fn lines_are_clipped_while_autowrap_is_off() {
+    let line = "x".repeat(120);
+    for (sequence, position) in [
+        (format!("\x1b[?7l{line}"), (99, 0)),
+        (format!("\x1b[?7l{line}\x1b[?7h\rfirst"), (5, 0)),
+        ("\x1b[?7l\x1b[1;99Hx\x1b[50b".into(), (99, 0)),
+        ("\x1b[?7l\x1b[1;100H漢漢".into(), (99, 0)),
+        // Only the wrap is lost, line feeds still move down.
+        (format!("\x1b[?7l{line}\r\n{line}\r\n"), (0, 2)),
+        // The mode survives a cursor restore, but not a reset.
+        (format!("\x1b7\x1b[?7l\x1b8{line}"), (99, 0)),
+        (format!("\x1b[?7l\x1bc{line}"), (20, 1)),
+        (format!("\x1b[?7l\x1b[!p{line}"), (20, 1)),
+    ] {
+        let mut cursor = terminal_cursor();
+        cursor.feed(format!("\x1b[H{sequence}").as_bytes());
+        assert_eq!(cursor.position(), position, "{sequence:?}");
+    }
+}
+
+#[test]
+fn clipped_line_wraps_again_once_autowrap_returns() {
+    // Multiplexers stay on the last cell, others wait beyond it to wrap.
+    for (term, position) in [
+        ("xterm-256color", (1, 1)),
+        ("tmux-256color", (99, 0)),
+        ("screen", (99, 0)),
+    ] {
+        let mut cursor = terminal_cursor().with_multiplexer(term, false);
+        cursor.feed(format!("\x1b[H\x1b[?7l{}\x1b[?7hy", "x".repeat(120)).as_bytes());
+        assert_eq!(cursor.position(), position, "{term}");
+    }
+}
