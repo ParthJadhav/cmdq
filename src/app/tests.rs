@@ -3290,7 +3290,6 @@ fn running_an_idle_draft_captures_immediate_followup_typing() {
 }
 
 #[test]
-<<<<<<< HEAD
 fn terminal_reset_anchors_following_output_at_home() {
     let mut cursor = crate::cursor_tracker::CursorTracker::new(80, 10);
     cursor.feed(b"\x1b[4;7H\x1bcfirst");
@@ -3743,8 +3742,9 @@ fn clipped_line_wraps_again_once_autowrap_returns() {
         cursor.feed(format!("\x1b[H\x1b[?7l{}\x1b[?7hy", "x".repeat(120)).as_bytes());
         assert_eq!(cursor.position(), position, "{term}");
     }
-||||||| 60e9b33
-=======
+}
+
+#[test]
 fn occupied_prompt_blocks_directory_confirmation_until_cleared() {
     let mut state = make_state();
     state.shell_state = ShellState::AtPrompt;
@@ -4488,5 +4488,4 @@ fn fish_keeps_a_rejected_line_so_the_queue_waits() {
     assert!(!dispatch_next_eligible(&mut state, None, &mut shell));
     assert!(state.queue.paused);
     assert_eq!(state.queue.len(), 1);
->>>>>>> a78deb3a166e1e0f42c167805160a15d4e98ba8c
 }
