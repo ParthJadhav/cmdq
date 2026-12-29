@@ -103,9 +103,11 @@ pub(super) fn handle_osc_event(
     }
     match event {
         // Bash's D already reset the mirror. Input forwarded while the
-        // prompt is being drawn belongs to this new line.
+        // prompt is being drawn belongs to this new line. Ctrl-C in a prompt
+        // hook makes Bash draw the prompt again, still for the same D.
         osc133::Event::PromptStart
-            if state.pending_bash_exit.is_some() && !state.bash_prompt_started =>
+            if state.pending_bash_exit.is_some()
+                && (!state.bash_prompt_started || recent_sigint(state)) =>
         {
             state.bash_prompt_started = true;
         }
@@ -253,6 +255,12 @@ fn reset_command_tracking(state: &mut AppState) {
     state.reset_child_modes();
 }
 
+fn recent_sigint(state: &AppState) -> bool {
+    state
+        .last_sigint_at
+        .is_some_and(|t| t.elapsed() <= SIGINT_AUTO_PAUSE_WINDOW)
+}
+
 /// Run the next queued command, unless the one that just ended was
 /// interrupted (pause instead) or an item is being edited.
 pub(super) fn handle_command_end(
@@ -260,9 +268,7 @@ pub(super) fn handle_command_end(
     exit_code: Option<i32>,
     shell: &mut ShellInput<'_>,
 ) -> bool {
-    let recent_sigint = state
-        .last_sigint_at
-        .is_some_and(|t| t.elapsed() <= SIGINT_AUTO_PAUSE_WINDOW);
+    let recent_sigint = recent_sigint(state);
     // Clearing the idle line must leave F2 pointing back to the queue.
     if !std::mem::take(&mut state.interrupted_prompt) || !recent_sigint {
         state.manual_passthrough = false;

@@ -4489,3 +4489,29 @@ fn fish_keeps_a_rejected_line_so_the_queue_waits() {
     assert!(state.queue.paused);
     assert_eq!(state.queue.len(), 1);
 }
+
+#[test]
+fn ctrl_c_during_a_bash_prompt_hook_pauses_the_queue() {
+    use crate::osc133::Event;
+    // Bash abandons the hook and draws the prompt again, without a new end.
+    for (typed, resumes) in [("", true), ("echo Space prefix", false)] {
+        let (mut state, mut screen) = bash_state_and_screen();
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let mut shell: Shell = Box::new(VecWriter(buf.clone()));
+        state.queue.push("pwd", false);
+        state.queue_dirty = true;
+        let drawing = [Event::CommandEnd { exit_code: Some(0) }, Event::PromptStart];
+        send_markers(drawing, &mut state, &mut screen, &mut shell);
+        for key in prompt_keys(&format!("^C {typed}")) {
+            handle_key(key, &mut state, &mut shell);
+        }
+        let redrawn = [Event::PromptStart, Event::PromptEnd];
+        send_markers(redrawn, &mut state, &mut screen, &mut shell);
+        assert!(state.queue.paused, "{typed}");
+        assert_eq!(state.queue.items()[0].command, "pwd", "{typed}");
+
+        handle_key(prompt_keys("^X").remove(0), &mut state, &mut shell);
+        assert_eq!(buf.lock().unwrap().ends_with(b"pwd\n"), resumes, "{typed}");
+        assert_eq!(state.queue.is_empty(), resumes, "{typed}");
+    }
+}
