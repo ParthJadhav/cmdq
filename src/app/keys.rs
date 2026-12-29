@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::key_encoding::encode_key_for_pty;
-use super::lifecycle::{ShellInput, dispatch_next_eligible, mark_command_started};
+use super::lifecycle::{ShellInput, dispatch_next_eligible, mark_command_started, note_interrupt};
 use super::queue_actions::{
     clear_queue, restore_removed_commands, toggle_queue_pause, withdraw_pending_clear,
 };
@@ -48,8 +48,7 @@ pub(super) fn handle_key(
         if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
             state.show_help = false;
             if matches!(state.shell_state, ShellState::Running) {
-                state.last_sigint_at = Some(Instant::now());
-                shell.send(&[ETX]);
+                interrupt_running(&key, state, shell);
             }
             return KeyOutcome::Continue;
         }
@@ -164,10 +163,9 @@ pub(super) fn handle_key(
         && matches!(state.shell_state, ShellState::Running)
         && !state.effective_passthrough()
     {
-        state.last_sigint_at = Some(Instant::now());
         state.child_input_active = false;
         state.running_output_tail.clear();
-        shell.send(&[ETX]);
+        interrupt_running(&key, state, shell);
         state.set_status("sent Ctrl-C to running command");
         return KeyOutcome::Continue;
     }
@@ -262,6 +260,14 @@ pub(super) fn handle_key(
             && !state.child.alt_screen
             && !state.child.mouse_capture
             && state.running_output_tail.looks_like_any_key_prompt();
+        // Preserve application-cursor keys (SS3), modified function keys,
+        // legacy encodings, and protocols negotiated by the child itself.
+        let bytes = original
+            .map(<[u8]>::to_vec)
+            .unwrap_or_else(|| encode_key_for_pty(&key));
+        if bytes.contains(&ETX) {
+            note_interrupt(state);
+        }
         let at_prompt = mirrors_shell_input(state);
         let submitted_prompt_line = if at_prompt {
             state.prompt.on_key(&key)
@@ -269,13 +275,7 @@ pub(super) fn handle_key(
             state.prompt.invalidate();
             None
         };
-        // Preserve application-cursor keys (SS3), modified function keys,
-        // legacy encodings, and protocols negotiated by the child itself.
-        let bytes = original
-            .map(<[u8]>::to_vec)
-            .unwrap_or_else(|| encode_key_for_pty(&key));
         if bytes.contains(&ETX) {
-            state.last_sigint_at = Some(Instant::now());
             state.interrupted_prompt = state.wait_for_bash_prompt
                 && state.shell_state == ShellState::AtPrompt
                 && state.manual_passthrough
@@ -331,7 +331,7 @@ pub(super) fn handle_key(
         }
         InputAction::ForwardToChild(bytes) => {
             if bytes.contains(&ETX) {
-                state.last_sigint_at = Some(Instant::now());
+                note_interrupt(state);
             }
             if mirrors_shell_input(state) {
                 state.prompt.on_key(&key);
@@ -470,6 +470,14 @@ fn send_held_escape(state: &mut AppState, shell: &mut ShellInput<'_>) {
         state.prompt.on_held_escape();
     }
     shell.send(b"\x1b");
+}
+
+fn interrupt_running(key: &KeyEvent, state: &mut AppState, shell: &mut ShellInput<'_>) {
+    note_interrupt(state);
+    if mirrors_shell_input(state) {
+        state.prompt.on_key(key);
+    }
+    shell.send(&[ETX]);
 }
 
 // F2 bypasses the queue editor, but still edits the same idle shell line. The

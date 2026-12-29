@@ -115,9 +115,10 @@ struct AppState {
     wait_for_bash_prompt: bool,
     pending_bash_exit: Option<Option<i32>>,
     /// The prompt being drawn after `pending_bash_exit` reported its start.
+    /// Ctrl-C makes Bash report it again.
     bash_prompt_started: bool,
-    /// Bash reported a start while `pending_bash_exit` still waits. It is a
-    /// prompt hook if the prompt's end follows, otherwise a real command.
+    /// Bash reported a start while `pending_bash_exit` still waits, or Ctrl-C
+    /// followed one. If more of the prompt follows, no command is running.
     unconfirmed_bash_start: bool,
     /// Bash's prompt ended with a submitted line still to be read. If that
     /// line runs nothing, the next prompt continues the queue, with no known

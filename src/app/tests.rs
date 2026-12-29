@@ -4515,3 +4515,69 @@ fn ctrl_c_during_a_bash_prompt_hook_pauses_the_queue() {
         assert_eq!(state.queue.is_empty(), resumes, "{typed}");
     }
 }
+
+#[test]
+fn ctrl_c_during_a_bash_prompt_hook_drops_the_line_submitted_before_it() {
+    use crate::osc133::Event;
+    // The terminal discards unread input on Ctrl-C, so only a line submitted
+    // after it still runs. A prompt tool can also drop the end marker.
+    for (typed, end_marker, runs) in [
+        ("make Enter ^C", true, false),
+        ("make Enter ^C", false, false),
+        ("^C make Enter", true, true),
+        ("make Enter ^C make Enter", true, true),
+    ] {
+        for f2 in [false, true] {
+            if typed == "make Enter ^C make Enter" && !f2 {
+                continue; // The second line would go to the queue instead.
+            }
+            let name = format!("{typed}, end marker: {end_marker}, F2: {f2}");
+            let (mut state, mut screen) = bash_state_and_screen();
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            let mut shell: Shell = Box::new(VecWriter(buf.clone()));
+            state.queue.push("pwd", false);
+            state.queue_dirty = true;
+            let drawing = [Event::CommandEnd { exit_code: Some(0) }, Event::PromptStart];
+            send_markers(drawing, &mut state, &mut screen, &mut shell);
+            state.manual_passthrough = f2;
+            for key in prompt_keys(typed) {
+                handle_key(key, &mut state, &mut shell);
+            }
+            send_markers([Event::PromptStart], &mut state, &mut screen, &mut shell);
+            if end_marker {
+                send_markers([Event::PromptEnd], &mut state, &mut screen, &mut shell);
+                assert!(state.queue.paused, "{name}");
+            }
+            assert_eq!(state.shell_state == ShellState::Running, runs, "{name}");
+            assert_eq!(state.command_started_at.is_some(), runs, "{name}");
+            assert_eq!(state.queue.items()[0].command, "pwd", "{name}");
+            if end_marker && !runs {
+                handle_key(prompt_keys("^X").remove(0), &mut state, &mut shell);
+                assert!(buf.lock().unwrap().ends_with(b"\x03pwd\n"), "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn line_that_runs_nothing_after_an_interrupt_returns_to_the_prompt() {
+    use crate::osc133::Event;
+    for line in ["echo Space )", "# Space note"] {
+        let (mut state, mut screen) = bash_state_and_screen();
+        let mut shell: Shell = Box::new(io::sink());
+        send_markers([Event::CommandStart], &mut state, &mut screen, &mut shell);
+        handle_key(prompt_keys("^C").remove(0), &mut state, &mut shell);
+        // A prompt tool dropped the end marker.
+        let interrupted = Event::CommandEnd {
+            exit_code: Some(130),
+        };
+        let drawn = [interrupted, Event::PromptStart];
+        send_markers(drawn, &mut state, &mut screen, &mut shell);
+        for key in prompt_keys(&format!("{line} Enter")) {
+            handle_key(key, &mut state, &mut shell);
+        }
+        send_markers([Event::PromptStart], &mut state, &mut screen, &mut shell);
+        assert_eq!(state.shell_state, ShellState::AtPrompt, "{line}");
+        assert!(state.command_started_at.is_none(), "{line}");
+    }
+}

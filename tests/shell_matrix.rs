@@ -1364,3 +1364,33 @@ fn continuation_line_after_f2_keeps_the_queue_until_the_construct_ends() {
         s.expect_queue(&path, |q| q.is_empty());
     }
 }
+
+#[test]
+fn bash_ctrl_c_in_a_prompt_hook_after_a_submitted_line_keeps_the_queue_usable() {
+    let Some(mut s) = Session::new("bash") else {
+        return;
+    };
+    // The hook is slow once `slow` exists, and says when it is running.
+    s.command(
+        r#"PROMPT_COMMAND="${PROMPT_COMMAND%_cmdq_prompt_end}"$'[[ ! -e slow ]] || { rm slow; echo HOOK; sleep 3; }\n_cmdq_prompt_end'"#,
+    );
+    s.expect_prompt_after(b"\x1b]133;D;0;cmdq=1");
+    let path = s.queue_path();
+    s.command("sleep 1; : > slow");
+    s.expect(b"\x1b]133;C;cmdq=1");
+    s.send(b"printf ran > queued\r");
+    s.expect_queue(&path, |q| q.len() == 1);
+    s.expect(b"HOOK");
+    s.output.clear();
+    s.send(b"echo typed > typed\r");
+    s.drain(Duration::from_millis(200));
+    s.send(b"\x03");
+    s.expect_queue(&path, |q| q.paused && q.len() == 1);
+    s.expect(b"MATRIX> ");
+    // Longer than the wait before a running command's terminal mode counts.
+    s.drain(Duration::from_millis(500));
+    s.send(b"\x18");
+    s.expect_file("queued", "ran");
+    s.expect_queue(&path, |q| q.is_empty());
+    assert!(!s.file("typed").exists());
+}
