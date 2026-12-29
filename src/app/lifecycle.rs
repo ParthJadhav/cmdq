@@ -80,6 +80,14 @@ pub(super) fn handle_osc_event(
         return Ok(());
     }
     let bash_prompt_ready = state.wait_for_bash_prompt && matches!(event, osc133::Event::PromptEnd);
+    if (bash_prompt_ready || event == osc133::Event::PromptStart)
+        && std::mem::take(&mut state.unconfirmed_bash_start)
+    {
+        // Bash still draws its prompt, so no submitted line is running.
+        state.shell_state = ShellState::AtPrompt;
+        state.command_started_at = None;
+        state.command_tty_check_after = None;
+    }
     let event = if bash_prompt_ready {
         let Some(exit_code) = state.pending_bash_exit.take() else {
             // Resize redraws can repeat B; only a preceding D may dispatch.
@@ -96,7 +104,18 @@ pub(super) fn handle_osc_event(
         state.queue_predecessor_exit = None;
     }
     match event {
+        // Bash's D already reset the mirror. Input forwarded while the
+        // prompt is being drawn belongs to this new line. Ctrl-C in a prompt
+        // hook makes Bash draw the prompt again, still for the same D.
+        osc133::Event::PromptStart
+            if state.pending_bash_exit.is_some() && !state.bash_prompt_started =>
+        {
+            state.bash_prompt_started = true;
+        }
         osc133::Event::PromptStart | osc133::Event::PromptEnd => {
+            // A prompt tool can replace PS1 and drop B. The next prompt then
+            // ends the wait for it.
+            state.pending_bash_exit = std::mem::take(&mut state.bash_line_pending).then_some(None);
             state.shell_state = ShellState::AtPrompt;
             // Enter only assumed that a command started. Zsh reports no start
             // or end for a line it rejects, just the next prompt.
@@ -112,22 +131,32 @@ pub(super) fn handle_osc_event(
             // the tty discipline immediately would misread that transient raw
             // mode as the child requesting direct input and route the next
             // queued keystrokes to the shell instead of the panel.
+            let unconfirmed =
+                state.pending_bash_exit.is_some() && state.shell_state == ShellState::AtPrompt;
+            let prompt = std::mem::take(&mut state.prompt);
             mark_command_started(state);
+            if unconfirmed {
+                // B may yet show that this was a hook. Keep the typed text.
+                state.prompt = prompt;
+                state.unconfirmed_bash_start = true;
+            }
         }
         osc133::Event::CommandEnd { exit_code } => {
             // Bash's deferred end is handled after its prompt has started.
             state.prompt_follows_command_end = !bash_prompt_ready;
-            let prompt_bracketed_paste = state.child.bracketed_paste;
-            let child = command_ended(state, exit_code);
-            if bash_prompt_ready {
-                // D already cleared the program's modes. Readline enables
-                // paste mode for the new prompt between D and B, so keep it.
-                state.child.bracketed_paste = prompt_bracketed_paste;
-            }
-            screen.end_child_modes(child.alt_screen, child.mouse_capture, child.focus_events)?;
-            if state.wait_for_bash_prompt && !bash_prompt_ready {
-                state.pending_bash_exit = Some(exit_code);
-                return Ok(());
+            if !bash_prompt_ready {
+                let child = command_ended(state, exit_code);
+                screen.end_child_modes(
+                    child.alt_screen,
+                    child.mouse_capture,
+                    child.focus_events,
+                )?;
+                if state.wait_for_bash_prompt {
+                    state.pending_bash_exit = Some(exit_code);
+                    state.bash_prompt_started = false;
+                    state.bash_line_pending = false;
+                    return Ok(());
+                }
             }
             let dispatched =
                 handle_command_end(state, exit_code, &mut ShellInput::new(shell, screen));
@@ -136,8 +165,10 @@ pub(super) fn handle_osc_event(
                 // get/set-winsize pair can overwrite an earlier resize. B
                 // follows that pair.
                 screen.resize_pty();
+                state.bash_line_pending = !dispatched && state.command_started_at.is_some();
             }
             if !dispatched
+                && state.shell_state == ShellState::AtPrompt
                 && !state.queue.paused
                 && !state.force_queue
                 && state.editor.editing_index.is_none()
@@ -217,10 +248,21 @@ pub(super) fn command_ended(state: &mut AppState, exit_code: Option<i32>) -> Chi
 
 /// Forget what was learned about the previous command line and program.
 fn reset_command_tracking(state: &mut AppState) {
-    state.prompt.new_prompt();
+    state.unconfirmed_bash_start = false;
+    state.prompt.reset();
     state.running_output_tail.clear();
     state.child_input_active = false;
     state.reset_child_modes();
+}
+
+/// Ctrl-C was sent. If Bash still draws its prompt, it starts over without a
+/// new D, and the terminal discards any line that was submitted meanwhile.
+pub(super) fn note_interrupt(state: &mut AppState) {
+    state.last_sigint_at = Some(Instant::now());
+    if state.pending_bash_exit.is_some() {
+        state.bash_prompt_started = false;
+        state.unconfirmed_bash_start = state.shell_state == ShellState::Running;
+    }
 }
 
 /// Run the next queued command, unless the one that just ended was
@@ -230,10 +272,13 @@ pub(super) fn handle_command_end(
     exit_code: Option<i32>,
     shell: &mut ShellInput<'_>,
 ) -> bool {
-    state.manual_passthrough = false;
     let recent_sigint = state
         .last_sigint_at
         .is_some_and(|t| t.elapsed() <= SIGINT_AUTO_PAUSE_WINDOW);
+    // Clearing the idle line must leave F2 pointing back to the queue.
+    if !std::mem::take(&mut state.interrupted_prompt) || !recent_sigint {
+        state.manual_passthrough = false;
+    }
     state.last_sigint_at = None;
     // If nothing was waiting for this command, a queue built or restored
     // later must not treat it as its predecessor.
@@ -261,6 +306,30 @@ pub(super) fn handle_command_end(
     dispatch_next_eligible(state, exit_code, shell)
 }
 
+/// Writing into an occupied line would append the command to the user's input.
+pub(super) fn pause_if_prompt_occupied(state: &mut AppState, prev_exit: Option<i32>) -> bool {
+    if state.shell_state != ShellState::AtPrompt || state.prompt.ready_for_dispatch() {
+        return false;
+    }
+    // Fish keeps a rejected line for editing. The others return to an empty
+    // prompt, and if every command would be skipped, nothing is written.
+    let mut items = state.queue.items().iter();
+    if state.prompt.awaits_rejection()
+        && state.shell_kind != ShellKind::Fish
+        && items.all(|item| item.skipped_after(prev_exit))
+    {
+        return false;
+    }
+    if !state.queue.paused || state.restored_queue_paused_locally {
+        state.restored_queue_paused_locally = false;
+        state.queue.paused = true;
+        state.queue_dirty = true;
+    }
+    state.set_status("Can't run: shell line is unfinished · finish it or Ctrl-C to clear");
+    save_queue_if_dirty(state);
+    true
+}
+
 /// Send the next runnable queued command to the shell and mark it running.
 /// Chained items whose predecessor failed are skipped into the recovery
 /// batch. The claim goes through the queue file, so only one session runs
@@ -270,7 +339,7 @@ pub(super) fn dispatch_next_eligible(
     prev_exit: Option<i32>,
     shell: &mut ShellInput<'_>,
 ) -> bool {
-    if state.pending_bash_exit.is_some() {
+    if state.pending_bash_exit.is_some() || pause_if_prompt_occupied(state, prev_exit) {
         return false;
     }
     if state.queue_dirty {
@@ -281,7 +350,10 @@ pub(super) fn dispatch_next_eligible(
     }
 
     let skipped = skip_failed_chain(state, prev_exit);
-    let Some(item) = state.queue.front().cloned() else {
+    // A line submitted before Bash finished its prompt runs first. The queue
+    // continues when that command ends, or at the next prompt.
+    let submitted = state.command_started_at.is_some();
+    let Some(item) = state.queue.front().filter(|_| !submitted).cloned() else {
         if skipped {
             state.queue_dirty = true;
             state.forget_resume_cwd_warning_if_empty();

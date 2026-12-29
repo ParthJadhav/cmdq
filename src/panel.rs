@@ -567,7 +567,8 @@ fn paint_hints(out: &mut impl Write, view: &PanelState<'_>, total_cols: u16) -> 
             } else if !view.queue.is_empty() {
                 actions.push(("Ctrl-X", "Pause"));
             }
-            if view.running {
+            // A paused queue keeps the keyboard, so Ctrl-Q can't leave it.
+            if view.running || (view.queue.paused && !view.queue.is_empty()) {
                 actions.push(("F2", "↑ Type above"));
             } else {
                 if !view.queue.paused && !view.force_queue {

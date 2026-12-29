@@ -81,10 +81,14 @@ fn make_state() -> AppState {
         queue_supported: true,
         wait_for_bash_prompt: false,
         pending_bash_exit: None,
+        bash_prompt_started: false,
+        unconfirmed_bash_start: false,
+        bash_line_pending: false,
         queue: Queue::new(),
         editor: LineEditor::new(),
         shell_state: ShellState::Running,
         manual_passthrough: false,
+        interrupted_prompt: false,
         auto_passthrough: false,
         child: ChildModes::default(),
         force_queue: false,
@@ -3737,5 +3741,843 @@ fn clipped_line_wraps_again_once_autowrap_returns() {
         let mut cursor = terminal_cursor().with_multiplexer(term, false);
         cursor.feed(format!("\x1b[H\x1b[?7l{}\x1b[?7hy", "x".repeat(120)).as_bytes());
         assert_eq!(cursor.position(), position, "{term}");
+    }
+}
+
+#[test]
+fn occupied_prompt_blocks_directory_confirmation_until_cleared() {
+    let mut state = make_state();
+    state.shell_state = ShellState::AtPrompt;
+    state.force_queue = true;
+    state.shell_cwd = Some(PathBuf::from("/tmp/current"));
+    state.queue.set_origin_cwd("/tmp/original");
+    state.queue.push("pwd", false);
+    state.queue_dirty = true;
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let mut w: Shell = Box::new(VecWriter(buf.clone()));
+    let f2 = KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE);
+    handle_key(f2, &mut state, &mut w);
+    handle_paste("echo prefix ".into(), &mut state, &mut w);
+    handle_key(f2, &mut state, &mut w);
+    for _ in 0..2 {
+        toggle_queue_pause(&mut state, &mut w);
+        assert!(state.queue.paused);
+        assert!(state.resume_cwd_confirmation_started_at.is_none());
+        assert!(state.status.contains("shell line is unfinished"));
+        assert_eq!(&*buf.lock().unwrap(), b"echo prefix ");
+    }
+
+    handle_key(f2, &mut state, &mut w);
+    handle_key(
+        KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        &mut state,
+        &mut w,
+    );
+    handle_key(f2, &mut state, &mut w);
+    toggle_queue_pause(&mut state, &mut w);
+    assert!(state.resume_cwd_confirmation_started_at.is_some());
+    toggle_queue_pause(&mut state, &mut w);
+    assert_eq!(&*buf.lock().unwrap(), b"echo prefix \x15pwd\n");
+}
+
+#[test]
+fn paused_queue_names_the_key_that_reaches_the_shell() {
+    let mut state = make_state();
+    state.shell_state = ShellState::AtPrompt;
+    let mut shell: Shell = Box::new(io::sink());
+    for key in prompt_keys("ls ^Q pwd Enter ^X") {
+        handle_key(key, &mut state, &mut shell);
+    }
+    assert!(state.status.contains("unfinished"));
+
+    let mut painted = Vec::new();
+    let view = state.panel_view();
+    panel::paint(&mut painted, &view, 5, 24, 80, true, (0, 0)).unwrap();
+    let painted = String::from_utf8(painted).unwrap();
+    assert!(painted.contains(&state.status), "clipped at 80 columns");
+    assert!(!painted.contains("Ctrl-Q"), "Ctrl-Q cannot leave the queue");
+    // The shortcut row names the key, so the message does not repeat it.
+    assert_eq!(painted.matches("Type above").count(), 1);
+
+    handle_key(prompt_keys("^Q").remove(0), &mut state, &mut shell);
+    assert!(state.editor_owns_input());
+    let f2 = KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE);
+    handle_key(f2, &mut state, &mut shell);
+    assert!(!state.editor_owns_input());
+}
+
+#[test]
+fn occupied_prompt_persists_a_restored_queues_local_pause() {
+    let mut state = make_state();
+    state.shell_state = ShellState::AtPrompt;
+    state.queue.push("pwd", false);
+    state.queue.save(&state.queue_path).unwrap();
+    state.queue_known_items = state.queue.item_snapshot();
+    state.queue.paused = true;
+    state.restored_queue_paused_locally = true;
+    state.prompt.on_paste("echo prefix ", false);
+    let mut shell: Shell = Box::new(io::sink());
+    toggle_queue_pause(&mut state, &mut shell);
+    let saved = Queue::load_or_default(&state.queue_path);
+    assert!(saved.paused);
+    assert_eq!(saved.items(), state.queue.items());
+    assert!(!state.restored_queue_paused_locally);
+}
+
+#[test]
+fn occupied_prompt_blocks_skipping_and_claiming() {
+    for key in [KeyCode::Up, KeyCode::Enter, KeyCode::Char(' ')] {
+        let mut state = make_state();
+        state.shell_state = ShellState::AtPrompt;
+        if key == KeyCode::Enter {
+            state.prompt.on_paste("echo one |", false);
+        }
+        state.prompt.on_key(&KeyEvent::new(key, KeyModifiers::NONE));
+        state.queue.push("conditional", true);
+        state.queue.push("pwd", false);
+        state.queue_dirty = true;
+        let expected = state.queue.items().to_vec();
+        let mut w: Shell = Box::new(io::sink());
+        assert!(!dispatch_next_eligible(&mut state, Some(1), &mut w));
+        let saved = Queue::load_or_default(&state.queue_path);
+        assert!(saved.paused);
+        assert_eq!(saved.items(), expected);
+        assert!(state.recovery.is_empty());
+    }
+}
+
+/// Keys named by `^U`, `^Down`, `M-b`, `Up` and so on. Other words are typed.
+fn prompt_keys(spec: &str) -> Vec<KeyEvent> {
+    let one = |code, modifiers| vec![KeyEvent::new(code, modifiers)];
+    let named = |name: &str| match name {
+        "Up" => Some(KeyCode::Up),
+        "Down" => Some(KeyCode::Down),
+        "Left" => Some(KeyCode::Left),
+        "Right" => Some(KeyCode::Right),
+        "End" => Some(KeyCode::End),
+        "Tab" => Some(KeyCode::Tab),
+        "Enter" => Some(KeyCode::Enter),
+        "Space" => Some(KeyCode::Char(' ')),
+        _ => None,
+    };
+    let modified = |name: &str| named(name).or_else(|| name.chars().next().map(KeyCode::Char));
+    spec.split(' ')
+        .flat_map(|word| {
+            if let Some(code) = named(word) {
+                one(code, KeyModifiers::NONE)
+            } else if let Some(code) = word.strip_prefix('^').and_then(modified) {
+                one(code, KeyModifiers::CONTROL)
+            } else if let Some(code) = word.strip_prefix("M-").and_then(modified) {
+                one(code, KeyModifiers::ALT)
+            } else {
+                word.chars()
+                    .flat_map(|c| one(KeyCode::Char(c), KeyModifiers::NONE))
+                    .collect()
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn queue_starts_only_when_the_prompt_is_surely_empty() {
+    for (spec, starts) in [
+        ("abc ^U", true),
+        ("git Space status ^W ^W", true),
+        ("abc ^A ^K", true),
+        ("abc", false),
+        // Recalled text, wherever the shell or a rebound key leaves the cursor.
+        ("Up", false),
+        ("Up ^U", false),
+        ("Up Down", false),
+        ("Up ^Down ^U", false),
+        ("Up ^A ^U ^E", false),
+        // The shell may still be reading a continuation line.
+        ("Up | Enter", false),
+        // Quoted keys are inserted, not obeyed.
+        ("abc ^V ^C", false),
+        ("Up ^A ^V ^E ^U", false),
+        // Word edges, modified keys and completions differ between shells.
+        ("a:b ^W", false),
+        ("x#y ^A M-f ^U", false),
+        ("abc M-Enter", false),
+        ("abc ^A ^End ^U", false),
+        // A completion pager can swallow both keys that would clear the line.
+        ("ab Tab ^E ^U", false),
+        // zsh and fish accept a suggestion here, so ^W leaves some of it.
+        ("gi Right ^W", false),
+        // Interrupting always recovers.
+        ("Up Down ^U ^C", true),
+        ("abc Tab ^C", true),
+    ] {
+        let mut state = make_state();
+        state.shell_state = ShellState::AtPrompt;
+        for key in prompt_keys(spec) {
+            state.prompt.on_key(&key);
+        }
+        state.queue.push("pwd", false);
+        state.queue_dirty = true;
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let mut shell: Shell = Box::new(VecWriter(buf.clone()));
+        assert_eq!(
+            dispatch_next_eligible(&mut state, None, &mut shell),
+            starts,
+            "{spec}"
+        );
+        let sent: &[u8] = if starts { b"pwd\n" } else { b"" };
+        assert_eq!(&*buf.lock().unwrap(), sent, "{spec}");
+        assert_eq!(state.queue.is_empty(), starts, "{spec}");
+        assert_eq!(state.queue.paused, !starts, "{spec}");
+    }
+}
+
+#[test]
+fn uncertain_edits_keep_prompt_shortcuts_and_fast_typing() {
+    for clear in ["Tab ^U", "ab ^T ^U", "Up Down ^U", "Up Left Right ^U"] {
+        let mut state = make_state();
+        state.shell_state = ShellState::AtPrompt;
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let mut shell: Shell = Box::new(VecWriter(buf.clone()));
+        for key in prompt_keys(&format!("{clear} ^X")) {
+            handle_key(key, &mut state, &mut shell);
+        }
+        assert!(buf.lock().unwrap().ends_with(b"\x15\x18"), "{clear}");
+        for key in prompt_keys("ls ^X ^E") {
+            handle_key(key, &mut state, &mut shell);
+        }
+        assert!(buf.lock().unwrap().ends_with(b"ls\x18\x05"), "{clear}");
+    }
+    for line in ["Up ^U ls", "ls#test M-b x", "ls#test M-b ^E"] {
+        let mut state = make_state();
+        state.shell_state = ShellState::AtPrompt;
+        let mut shell: Shell = Box::new(io::sink());
+        for key in prompt_keys(&format!("{line} Enter e")) {
+            handle_key(key, &mut state, &mut shell);
+        }
+        assert_eq!(state.editor.buffer, "e", "{line}");
+    }
+}
+
+#[test]
+fn uncertain_history_offers_interrupt_and_explicit_resume() {
+    let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    let f2 = KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE);
+    // Ctrl-C clears the shell's line after F2 and straight from the queue.
+    for recovery in [
+        vec![f2, ctrl('c'), f2, ctrl('x')],
+        vec![ctrl('c'), ctrl('x')],
+    ] {
+        let mut state = make_state();
+        state.shell_state = ShellState::AtPrompt;
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let mut shell: Shell = Box::new(VecWriter(buf.clone()));
+        for key in [ctrl('p'), ctrl('n'), ctrl('u'), ctrl('q')] {
+            handle_key(key, &mut state, &mut shell);
+        }
+        state.queue.push("pwd", false);
+        handle_key(ctrl('x'), &mut state, &mut shell);
+        assert!(state.queue.paused);
+        assert!(state.status.contains("Ctrl-C"));
+        for key in recovery {
+            handle_key(key, &mut state, &mut shell);
+        }
+        assert_eq!(&*buf.lock().unwrap(), b"\x10\x0e\x15\x03pwd\n");
+    }
+}
+
+#[test]
+fn f2_paste_after_blank_line_keeps_unsubmitted_text_separate() {
+    let mut state = make_state();
+    state.shell_state = ShellState::AtPrompt;
+    state.force_queue = true;
+    state.queue.push("pwd", false);
+    state.queue_dirty = true;
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let mut shell: Shell = Box::new(VecWriter(buf.clone()));
+    let f2 = KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE);
+    let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    handle_key(f2, &mut state, &mut shell);
+    handle_paste("\necho prefix ".into(), &mut state, &mut shell);
+    handle_key(f2, &mut state, &mut shell);
+    handle_key(ctrl('x'), &mut state, &mut shell);
+    assert_eq!(&*buf.lock().unwrap(), b"\necho prefix ");
+    assert!(state.queue.paused);
+    assert_eq!(state.queue.items()[0].command, "pwd");
+    for key in [f2, ctrl('u'), f2, ctrl('x')] {
+        handle_key(key, &mut state, &mut shell);
+    }
+    assert_eq!(&*buf.lock().unwrap(), b"\necho prefix \x15pwd\n");
+}
+
+#[test]
+fn bash_prompt_markers_preserve_input_forwarded_after_command_end() {
+    use crate::osc133::Event;
+    for before_start in [false, true] {
+        let (mut state, mut screen) = bash_state_and_screen();
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let mut shell: Shell = Box::new(VecWriter(buf.clone()));
+        state.queue.push("pwd", false);
+        state.queue_dirty = true;
+        state.manual_passthrough = true;
+        send_markers(
+            [Event::CommandEnd { exit_code: Some(0) }],
+            &mut state,
+            &mut screen,
+            &mut shell,
+        );
+        if !before_start {
+            send_markers([Event::PromptStart], &mut state, &mut screen, &mut shell);
+        }
+        handle_paste("echo prefix ".into(), &mut state, &mut shell);
+        if before_start {
+            send_markers([Event::PromptStart], &mut state, &mut screen, &mut shell);
+        }
+        send_markers([Event::PromptEnd], &mut state, &mut screen, &mut shell);
+        assert_eq!(&*buf.lock().unwrap(), b"echo prefix ");
+        let saved = Queue::load_or_default(&state.queue_path);
+        assert!(saved.paused);
+        assert_eq!(saved.items()[0].command, "pwd");
+    }
+}
+
+#[test]
+fn separate_escape_after_f2_blocks_dispatch_until_interrupted() {
+    // Escape joins the next key as a Meta command, even after a long pause.
+    for (keys, waits) in [
+        ("b ^U", false),
+        ("b ^U", true),
+        (". ^H", false),
+        (". ^H", true),
+        ("^C", false),
+    ] {
+        let mut state = make_state();
+        state.shell_state = ShellState::AtPrompt;
+        state.force_queue = true;
+        state.queue.push("pwd", false);
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let mut shell: Shell = Box::new(VecWriter(buf.clone()));
+        let f2 = KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE);
+        handle_key(f2, &mut state, &mut shell);
+        handle_key(esc_press(), &mut state, &mut shell);
+        if waits {
+            state.last_esc_at = Some(Instant::now() - ESC_DOUBLE_TAP_WINDOW * 2);
+            let mut shell = ShellInput::detached(shell.as_mut());
+            flush_pending_escape_if_due(&mut state, &mut shell);
+        }
+        assert_eq!(buf.lock().unwrap().is_empty(), !waits);
+        for key in prompt_keys(keys) {
+            handle_key(key, &mut state, &mut shell);
+        }
+        assert_eq!(buf.lock().unwrap()[0], 0x1b);
+        for key in [f2, prompt_keys("^X").remove(0)] {
+            handle_key(key, &mut state, &mut shell);
+        }
+        assert!(state.queue.paused, "{keys}, waits: {waits}");
+        assert_eq!(state.queue.items()[0].command, "pwd");
+        assert!(!buf.lock().unwrap().ends_with(b"pwd\n"));
+
+        for key in [f2, prompt_keys("^C").remove(0), f2] {
+            handle_key(key, &mut state, &mut shell);
+        }
+        handle_key(prompt_keys("^X").remove(0), &mut state, &mut shell);
+        assert!(buf.lock().unwrap().ends_with(b"\x03pwd\n"));
+        assert!(state.queue.is_empty());
+    }
+}
+
+#[test]
+fn bash_hook_after_prompt_markers_does_not_count_as_a_command() {
+    use crate::osc133::Event;
+    for typed in ["", "echo prefix "] {
+        let (mut state, mut screen) = bash_state_and_screen();
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let mut shell: Shell = Box::new(VecWriter(buf.clone()));
+        state.queue.push("pwd", false);
+        state.queue_dirty = true;
+        let end = Event::CommandEnd { exit_code: Some(0) };
+        send_markers([end], &mut state, &mut screen, &mut shell);
+        for key in prompt_keys(typed) {
+            state.prompt.on_key(&key);
+        }
+        // The hook runs after cmdq's own, so its start is reported before B.
+        let rest = [Event::PromptStart, Event::CommandStart, Event::PromptEnd];
+        send_markers(rest, &mut state, &mut screen, &mut shell);
+        let starts = typed.is_empty();
+        assert_eq!(state.queue.is_empty(), starts, "{typed}");
+        assert_eq!(state.queue.paused, !starts, "{typed}");
+        let sent: &[u8] = if starts { b"pwd\n" } else { b"" };
+        assert_eq!(&*buf.lock().unwrap(), sent, "{typed}");
+    }
+}
+
+#[test]
+fn command_submitted_before_bash_prompt_keeps_the_previous_result() {
+    use crate::osc133::Event;
+    for (exit_code, left) in [(130, 2), (1, 1)] {
+        let (mut state, mut screen) = bash_state_and_screen();
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let mut shell: Shell = Box::new(VecWriter(buf.clone()));
+        state.queue.push("conditional", true);
+        state.queue.push("pwd", false);
+        state.queue_dirty = true;
+        state.manual_passthrough = true;
+        let end = Event::CommandEnd {
+            exit_code: Some(exit_code),
+        };
+        send_markers([end], &mut state, &mut screen, &mut shell);
+        for key in prompt_keys("make Enter") {
+            handle_key(key, &mut state, &mut shell);
+        }
+        let prompt = [Event::PromptStart, Event::PromptEnd];
+        send_markers(prompt, &mut state, &mut screen, &mut shell);
+        assert_eq!(state.shell_state, ShellState::Running);
+        assert!(!state.manual_passthrough);
+        assert_eq!(&*buf.lock().unwrap(), b"make\r");
+        let saved = Queue::load_or_default(&state.queue_path);
+        assert_eq!(state.queue.items().len(), left, "exit {exit_code}");
+        assert_eq!(state.queue.paused, exit_code == 130);
+        if exit_code == 1 {
+            assert_eq!(saved.items(), state.queue.items());
+        }
+    }
+}
+
+#[test]
+fn command_after_clearing_the_shell_line_returns_to_the_queue() {
+    // Only Bash reports an end for Ctrl-C on an idle line. Elsewhere, and when
+    // Ctrl-C is quoted, the next end belongs to a command the user ran.
+    for (bash, keys, stays) in [
+        (false, "^C ls Enter", false),
+        (true, "^V ^C Enter", false),
+        (true, "^C", true),
+    ] {
+        let mut state = make_state();
+        state.wait_for_bash_prompt = bash;
+        state.shell_state = ShellState::AtPrompt;
+        state.force_queue = true;
+        state.queue.push("pwd", false);
+        state.queue.paused = true;
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let mut shell: Shell = Box::new(VecWriter(buf.clone()));
+        let f2 = KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE);
+        handle_key(f2, &mut state, &mut shell);
+        for key in prompt_keys(keys) {
+            handle_key(key, &mut state, &mut shell);
+        }
+        lifecycle::command_ended(&mut state, Some(0));
+        handle_command_end(&mut state, Some(0), &mut shell);
+        assert_eq!(state.manual_passthrough, stays, "bash {bash}: {keys}");
+        if stays {
+            handle_key(f2, &mut state, &mut shell);
+        }
+        handle_key(prompt_keys("^X").remove(0), &mut state, &mut shell);
+        assert!(buf.lock().unwrap().ends_with(b"pwd\n"), "{keys}");
+        assert!(state.queue.is_empty(), "{keys}");
+    }
+}
+
+#[test]
+fn bash_prompt_without_an_end_marker_still_tracks_commands() {
+    use crate::osc133::Event;
+    let (mut state, mut screen) = bash_state_and_screen();
+    let mut shell: Shell = Box::new(io::sink());
+    for (line, started) in [("echo )", false), ("# note", false), ("Up", true)] {
+        let end = Event::CommandEnd { exit_code: Some(0) };
+        let drawn = [end, Event::PromptStart];
+        send_markers(drawn, &mut state, &mut screen, &mut shell);
+        for key in prompt_keys(&format!("{line} Enter")) {
+            handle_key(key, &mut state, &mut shell);
+        }
+        // Bash reports a start only when the line runs something.
+        let next = if started {
+            Event::CommandStart
+        } else {
+            Event::PromptStart
+        };
+        send_markers([next], &mut state, &mut screen, &mut shell);
+        assert_eq!(state.shell_state == ShellState::Running, started, "{line}");
+        assert_eq!(state.command_started_at.is_some(), started, "{line}");
+    }
+}
+
+#[test]
+fn queue_continues_after_an_early_line_that_runs_nothing() {
+    use crate::osc133::Event;
+    // Typed while Bash still draws its prompt. The line leads only to another
+    // prompt. A hook can report a start each time.
+    for (typed, continues) in [
+        ("# Space note Enter", true),
+        ("echo Space ) Enter", true),
+        ("Enter", true),
+        ("Enter echo Space prefix", false),
+    ] {
+        for hook in [false, true] {
+            let (mut state, mut screen) = bash_state_and_screen();
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            let mut shell: Shell = Box::new(VecWriter(buf.clone()));
+            state.queue.push("pwd", false);
+            state.queue_dirty = true;
+            state.manual_passthrough = true;
+            let end = Event::CommandEnd { exit_code: Some(0) };
+            send_markers([end], &mut state, &mut screen, &mut shell);
+            for key in prompt_keys(typed) {
+                handle_key(key, &mut state, &mut shell);
+            }
+            for _ in 0..2 {
+                send_markers([Event::PromptStart], &mut state, &mut screen, &mut shell);
+                if hook {
+                    send_markers([Event::CommandStart], &mut state, &mut screen, &mut shell);
+                }
+                send_markers([Event::PromptEnd], &mut state, &mut screen, &mut shell);
+            }
+            let sent = buf.lock().unwrap().ends_with(b"pwd\n");
+            assert_eq!(sent, continues, "{typed}, hook: {hook}");
+            assert_eq!(state.queue.is_empty(), continues, "{typed}, hook: {hook}");
+            assert_eq!(state.queue.paused, !continues, "{typed}, hook: {hook}");
+        }
+    }
+}
+
+#[test]
+fn typing_before_the_start_marker_does_not_hide_a_recalled_command() {
+    use crate::osc133::Event;
+    for typed_ahead in ["p", "^C", "Left"] {
+        let (mut state, mut screen) = bash_state_and_screen();
+        let mut shell: Shell = Box::new(io::sink());
+        // A prompt tool dropped the end marker.
+        let drawn = [Event::CommandEnd { exit_code: Some(0) }, Event::PromptStart];
+        send_markers(drawn, &mut state, &mut screen, &mut shell);
+        for key in prompt_keys(&format!("Up Enter {typed_ahead}")) {
+            handle_key(key, &mut state, &mut shell);
+        }
+        send_markers([Event::CommandStart], &mut state, &mut screen, &mut shell);
+        assert_eq!(state.shell_state, ShellState::Running, "{typed_ahead}");
+        handle_key(prompt_keys("w").remove(0), &mut state, &mut shell);
+        assert_eq!(state.editor.buffer, "w", "{typed_ahead}");
+    }
+}
+
+#[test]
+fn line_read_ahead_by_bash_still_counts_as_running() {
+    use crate::osc133::Event;
+    let (mut state, mut screen) = bash_state_and_screen();
+    let mut shell: Shell = Box::new(io::sink());
+    // Typed or pasted before the previous command ended, so no Enter precedes
+    // the start. A prompt tool dropped the end marker.
+    let end = Event::CommandEnd { exit_code: Some(0) };
+    let started = [end, Event::PromptStart, Event::CommandStart];
+    send_markers(started, &mut state, &mut screen, &mut shell);
+    assert_eq!(state.shell_state, ShellState::Running);
+    for key in prompt_keys("pwd Enter") {
+        handle_key(key, &mut state, &mut shell);
+    }
+    assert_eq!(state.queue.items()[0].command, "pwd");
+}
+
+#[test]
+fn f2_input_during_a_bash_prompt_hook_stays_out_of_the_queue() {
+    use crate::osc133::Event;
+    for (typed, pasted, submits) in [
+        ("echo Space prefix", "", false),
+        ("", "echo prefix", false),
+        ("make Enter", "", true),
+        ("", "make\n", true),
+    ] {
+        let (mut state, mut screen) = bash_state_and_screen();
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let mut shell: Shell = Box::new(VecWriter(buf.clone()));
+        state.queue.push("pwd", false);
+        state.queue_dirty = true;
+        let end = Event::CommandEnd { exit_code: Some(0) };
+        let hook = [end, Event::PromptStart, Event::CommandStart];
+        send_markers(hook, &mut state, &mut screen, &mut shell);
+        state.manual_passthrough = true;
+        for key in prompt_keys(typed) {
+            handle_key(key, &mut state, &mut shell);
+        }
+        if !pasted.is_empty() {
+            handle_paste(pasted.into(), &mut state, &mut shell);
+        }
+        send_markers([Event::PromptEnd], &mut state, &mut screen, &mut shell);
+        let running = state.shell_state == ShellState::Running;
+        assert_eq!(running, submits, "{typed}{pasted}");
+        assert_eq!(state.queue.paused, !submits, "{typed}{pasted}");
+        assert_eq!(state.queue.items()[0].command, "pwd");
+        assert!(!buf.lock().unwrap().ends_with(b"pwd\n"));
+    }
+}
+
+#[test]
+fn early_line_that_runs_nothing_leaves_no_result_to_follow() {
+    use crate::osc133::Event;
+    // The line is typed while Bash still draws the prompt after a success.
+    for paused in [false, true] {
+        let (mut state, mut screen) = bash_state_and_screen();
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let mut shell: Shell = Box::new(VecWriter(buf.clone()));
+        state.queue.push("conditional", true);
+        state.queue.paused = paused;
+        state.queue_dirty = true;
+        state.manual_passthrough = true;
+        let end = Event::CommandEnd { exit_code: Some(0) };
+        send_markers([end], &mut state, &mut screen, &mut shell);
+        for key in prompt_keys("echo Space ) Enter") {
+            handle_key(key, &mut state, &mut shell);
+        }
+        for _ in 0..2 {
+            let prompt = [Event::PromptStart, Event::PromptEnd];
+            send_markers(prompt, &mut state, &mut screen, &mut shell);
+        }
+        if paused {
+            handle_key(prompt_keys("^X").remove(0), &mut state, &mut shell);
+        }
+        assert!(state.queue.is_empty(), "paused: {paused}");
+        assert_eq!(state.recovery.len(), 1, "paused: {paused}");
+        assert_eq!(&*buf.lock().unwrap(), b"echo )\r", "paused: {paused}");
+    }
+}
+
+#[test]
+fn unanswered_line_blocks_the_queue_even_if_it_looks_complete() {
+    for (line, starts) in [
+        ("echo hi; if true", false),
+        ("ls | while read f; do echo $f", false),
+        ("f()", false),
+        ("function greet", false),
+        ("begin", false),
+        // A blank line only leads to another prompt.
+        ("", true),
+    ] {
+        for pasted in [false, true] {
+            let mut state = make_state();
+            state.shell_state = ShellState::AtPrompt;
+            state.force_queue = true;
+            state.queue.push("pwd", false);
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            let mut shell: Shell = Box::new(VecWriter(buf.clone()));
+            let f2 = KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE);
+            let resume = || prompt_keys("^X").remove(0);
+            handle_key(f2, &mut state, &mut shell);
+            if pasted {
+                handle_paste(format!("{line}\n"), &mut state, &mut shell);
+            } else {
+                for c in line.chars() {
+                    let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+                    handle_key(key, &mut state, &mut shell);
+                }
+                handle_key(prompt_keys("Enter").remove(0), &mut state, &mut shell);
+            }
+            for key in [f2, resume()] {
+                handle_key(key, &mut state, &mut shell);
+            }
+            let sent = buf.lock().unwrap().ends_with(b"pwd\n");
+            assert_eq!(sent, starts, "{line}, pasted: {pasted}");
+            assert_eq!(state.queue.is_empty(), starts, "{line}, pasted: {pasted}");
+            if !starts {
+                assert!(state.queue.paused, "{line}, pasted: {pasted}");
+                handle_key(resume(), &mut state, &mut shell);
+                assert_eq!(state.queue.len(), 1, "{line}, pasted: {pasted}");
+                for key in [f2, prompt_keys("^C").remove(0), f2, resume()] {
+                    handle_key(key, &mut state, &mut shell);
+                }
+                assert!(buf.lock().unwrap().ends_with(b"\x03pwd\n"), "{line}");
+            }
+        }
+    }
+}
+
+#[test]
+fn next_prompt_keeps_input_sent_ahead_of_it() {
+    use crate::osc133::Event;
+    // F2 input that reaches the shell before it draws the next prompt.
+    for (typed, pasted, starts) in [
+        ("echo Space ) Enter", "", true),
+        ("Enter", "", true),
+        ("Enter echo Space prefix", "", false),
+        ("Enter Up", "", false),
+        ("", "# note\n", true),
+        ("", "# note\necho prefix ", false),
+        // This prompt answers the blank line, not the unfinished one.
+        ("", "\necho hi; if true\n", false),
+    ] {
+        let (mut state, mut screen) = bash_state_and_screen();
+        state.force_queue = true;
+        state.queue.push("pwd", false);
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let mut shell: Shell = Box::new(VecWriter(buf.clone()));
+        let f2 = KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE);
+        handle_key(f2, &mut state, &mut shell);
+        for key in prompt_keys(typed) {
+            handle_key(key, &mut state, &mut shell);
+        }
+        if !pasted.is_empty() {
+            handle_paste(pasted.into(), &mut state, &mut shell);
+        }
+        let prompt = [Event::PromptStart, Event::PromptEnd];
+        send_markers(prompt, &mut state, &mut screen, &mut shell);
+        for key in [f2, prompt_keys("^X").remove(0)] {
+            handle_key(key, &mut state, &mut shell);
+        }
+        let sent = buf.lock().unwrap().ends_with(b"pwd\n");
+        assert_eq!(sent, starts, "{typed}{pasted}");
+        assert_eq!(state.queue.is_empty(), starts, "{typed}{pasted}");
+    }
+}
+
+#[test]
+fn conditional_queue_waits_for_an_open_construct() {
+    // Nothing but the shell's next marker tells these from a complete line.
+    // The last three contain a `)` that is not a syntax error on its own.
+    for input in [
+        "echo hi; if true\n",
+        "ls | while read f; do echo $f\n",
+        "f()\n",
+        "function greet\n",
+        "begin\n",
+        "echo hi; if true # )\n",
+        "time case x in a)\n",
+        "echo )\necho hi; if true\n",
+    ] {
+        for pasted in [false, true] {
+            let mut state = make_state();
+            state.shell_state = ShellState::AtPrompt;
+            state.force_queue = true;
+            state.queue.push("pwd", true);
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            let mut shell: Shell = Box::new(VecWriter(buf.clone()));
+            let f2 = KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE);
+            let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+            handle_key(f2, &mut state, &mut shell);
+            if pasted {
+                handle_paste(input.into(), &mut state, &mut shell);
+            } else {
+                for c in input.chars() {
+                    let code = if c == '\n' {
+                        KeyCode::Enter
+                    } else {
+                        KeyCode::Char(c)
+                    };
+                    let key = KeyEvent::new(code, KeyModifiers::NONE);
+                    handle_key(key, &mut state, &mut shell);
+                }
+            }
+            for key in [f2, ctrl_x, ctrl_x] {
+                handle_key(key, &mut state, &mut shell);
+            }
+            assert!(state.queue.paused, "{input}, pasted: {pasted}");
+            assert_eq!(state.queue.len(), 1, "{input}, pasted: {pasted}");
+            assert!(state.recovery.is_empty(), "{input}, pasted: {pasted}");
+            assert!(state.status.contains("unfinished"), "{input}");
+
+            // The construct is finished and succeeds, so the queue may follow.
+            lifecycle::command_ended(&mut state, Some(0));
+            handle_command_end(&mut state, Some(0), &mut shell);
+            handle_key(ctrl_x, &mut state, &mut shell);
+            assert!(buf.lock().unwrap().ends_with(b"pwd\n"), "{input}");
+        }
+    }
+}
+
+#[test]
+fn fish_keeps_a_rejected_line_so_the_queue_waits() {
+    let mut state = make_state();
+    state.shell_kind = ShellKind::Fish;
+    state.shell_state = ShellState::AtPrompt;
+    state.queue.push("pwd", true);
+    state.prompt.on_paste("echo )\n", false);
+    let mut shell: Shell = Box::new(io::sink());
+    assert!(!dispatch_next_eligible(&mut state, None, &mut shell));
+    assert!(state.queue.paused);
+    assert_eq!(state.queue.len(), 1);
+}
+
+#[test]
+fn ctrl_c_during_a_bash_prompt_hook_pauses_the_queue() {
+    use crate::osc133::Event;
+    // Bash abandons the hook and draws the prompt again, without a new end.
+    for (typed, resumes) in [("", true), ("echo Space prefix", false)] {
+        let (mut state, mut screen) = bash_state_and_screen();
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let mut shell: Shell = Box::new(VecWriter(buf.clone()));
+        state.queue.push("pwd", false);
+        state.queue_dirty = true;
+        let drawing = [Event::CommandEnd { exit_code: Some(0) }, Event::PromptStart];
+        send_markers(drawing, &mut state, &mut screen, &mut shell);
+        for key in prompt_keys(&format!("^C {typed}")) {
+            handle_key(key, &mut state, &mut shell);
+        }
+        let redrawn = [Event::PromptStart, Event::PromptEnd];
+        send_markers(redrawn, &mut state, &mut screen, &mut shell);
+        assert!(state.queue.paused, "{typed}");
+        assert_eq!(state.queue.items()[0].command, "pwd", "{typed}");
+
+        handle_key(prompt_keys("^X").remove(0), &mut state, &mut shell);
+        assert_eq!(buf.lock().unwrap().ends_with(b"pwd\n"), resumes, "{typed}");
+        assert_eq!(state.queue.is_empty(), resumes, "{typed}");
+    }
+}
+
+#[test]
+fn ctrl_c_during_a_bash_prompt_hook_drops_the_line_submitted_before_it() {
+    use crate::osc133::Event;
+    // The terminal discards unread input on Ctrl-C, so only a line submitted
+    // after it still runs. A prompt tool can also drop the end marker.
+    for (typed, end_marker, runs) in [
+        ("make Enter ^C", true, false),
+        ("make Enter ^C", false, false),
+        ("^C make Enter", true, true),
+        ("make Enter ^C make Enter", true, true),
+    ] {
+        for f2 in [false, true] {
+            if typed == "make Enter ^C make Enter" && !f2 {
+                continue; // The second line would go to the queue instead.
+            }
+            let name = format!("{typed}, end marker: {end_marker}, F2: {f2}");
+            let (mut state, mut screen) = bash_state_and_screen();
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            let mut shell: Shell = Box::new(VecWriter(buf.clone()));
+            state.queue.push("pwd", false);
+            state.queue_dirty = true;
+            let drawing = [Event::CommandEnd { exit_code: Some(0) }, Event::PromptStart];
+            send_markers(drawing, &mut state, &mut screen, &mut shell);
+            state.manual_passthrough = f2;
+            for key in prompt_keys(typed) {
+                handle_key(key, &mut state, &mut shell);
+            }
+            send_markers([Event::PromptStart], &mut state, &mut screen, &mut shell);
+            if end_marker {
+                send_markers([Event::PromptEnd], &mut state, &mut screen, &mut shell);
+                assert!(state.queue.paused, "{name}");
+            }
+            assert_eq!(state.shell_state == ShellState::Running, runs, "{name}");
+            assert_eq!(state.command_started_at.is_some(), runs, "{name}");
+            assert_eq!(state.queue.items()[0].command, "pwd", "{name}");
+            if end_marker && !runs {
+                handle_key(prompt_keys("^X").remove(0), &mut state, &mut shell);
+                assert!(buf.lock().unwrap().ends_with(b"\x03pwd\n"), "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn line_that_runs_nothing_after_an_interrupt_returns_to_the_prompt() {
+    use crate::osc133::Event;
+    for line in ["echo Space )", "# Space note"] {
+        let (mut state, mut screen) = bash_state_and_screen();
+        let mut shell: Shell = Box::new(io::sink());
+        send_markers([Event::CommandStart], &mut state, &mut screen, &mut shell);
+        handle_key(prompt_keys("^C").remove(0), &mut state, &mut shell);
+        // A prompt tool dropped the end marker.
+        let interrupted = Event::CommandEnd {
+            exit_code: Some(130),
+        };
+        let drawn = [interrupted, Event::PromptStart];
+        send_markers(drawn, &mut state, &mut screen, &mut shell);
+        for key in prompt_keys(&format!("{line} Enter")) {
+            handle_key(key, &mut state, &mut shell);
+        }
+        send_markers([Event::PromptStart], &mut state, &mut screen, &mut shell);
+        assert_eq!(state.shell_state, ShellState::AtPrompt, "{line}");
+        assert!(state.command_started_at.is_none(), "{line}");
     }
 }

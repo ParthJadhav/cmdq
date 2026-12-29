@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::key_encoding::encode_key_for_pty;
-use super::lifecycle::{ShellInput, dispatch_next_eligible, mark_command_started};
+use super::lifecycle::{ShellInput, dispatch_next_eligible, mark_command_started, note_interrupt};
 use super::queue_actions::{
     clear_queue, restore_removed_commands, toggle_queue_pause, withdraw_pending_clear,
 };
@@ -48,8 +48,7 @@ pub(super) fn handle_key(
         if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
             state.show_help = false;
             if matches!(state.shell_state, ShellState::Running) {
-                state.last_sigint_at = Some(Instant::now());
-                shell.send(&[ETX]);
+                interrupt_running(&key, state, shell);
             }
             return KeyOutcome::Continue;
         }
@@ -135,10 +134,7 @@ pub(super) fn handle_key(
             return KeyOutcome::Continue;
         }
     } else if state.last_esc_at.is_some() {
-        if !state.editor_owns_input() {
-            shell.send(b"\x1b");
-        }
-        state.last_esc_at = None;
+        send_held_escape(state, shell);
     }
 
     if !state.editor_owns_input() && should_open_queue_for_running_key(&key, state) {
@@ -167,10 +163,9 @@ pub(super) fn handle_key(
         && matches!(state.shell_state, ShellState::Running)
         && !state.effective_passthrough()
     {
-        state.last_sigint_at = Some(Instant::now());
         state.child_input_active = false;
         state.running_output_tail.clear();
-        shell.send(&[ETX]);
+        interrupt_running(&key, state, shell);
         state.set_status("sent Ctrl-C to running command");
         return KeyOutcome::Continue;
     }
@@ -265,20 +260,29 @@ pub(super) fn handle_key(
             && !state.child.alt_screen
             && !state.child.mouse_capture
             && state.running_output_tail.looks_like_any_key_prompt();
-        let at_prompt = state.shell_state == ShellState::AtPrompt && !state.effective_passthrough();
-        let submitted_prompt_line = if at_prompt {
-            state.prompt.on_key(&key)
-        } else {
-            state.prompt.invalidate();
-            None
-        };
         // Preserve application-cursor keys (SS3), modified function keys,
         // legacy encodings, and protocols negotiated by the child itself.
         let bytes = original
             .map(<[u8]>::to_vec)
             .unwrap_or_else(|| encode_key_for_pty(&key));
         if bytes.contains(&ETX) {
-            state.last_sigint_at = Some(Instant::now());
+            note_interrupt(state);
+        }
+        let at_prompt = mirrors_shell_input(state);
+        let submitted_prompt_line = if at_prompt {
+            state.prompt.on_key(&key)
+        } else {
+            state.prompt.invalidate();
+            None
+        };
+        if bytes.contains(&ETX) {
+            state.interrupted_prompt = state.wait_for_bash_prompt
+                && state.shell_state == ShellState::AtPrompt
+                && state.manual_passthrough
+                && state.queue.paused;
+        } else if key.code == KeyCode::Enter {
+            // The next command end belongs to this line, not to the Ctrl-C.
+            state.interrupted_prompt = false;
         }
         if !bytes.is_empty() {
             shell.send(&bytes);
@@ -302,7 +306,7 @@ pub(super) fn handle_key(
                 .prompt
                 .starts_command(&key, submitted_prompt_line.as_deref())
         {
-            mark_command_started(state);
+            line_submitted(state);
         }
         return KeyOutcome::Continue;
     }
@@ -327,7 +331,10 @@ pub(super) fn handle_key(
         }
         InputAction::ForwardToChild(bytes) => {
             if bytes.contains(&ETX) {
-                state.last_sigint_at = Some(Instant::now());
+                note_interrupt(state);
+            }
+            if mirrors_shell_input(state) {
+                state.prompt.on_key(&key);
             }
             shell.send(&bytes);
         }
@@ -451,10 +458,46 @@ pub(super) fn flush_pending_escape_if_due(state: &mut AppState, shell: &mut Shel
     if !expired {
         return;
     }
-    if !state.editor_owns_input() {
-        shell.send(b"\x1b");
-    }
+    send_held_escape(state, shell);
+}
+
+fn send_held_escape(state: &mut AppState, shell: &mut ShellInput<'_>) {
     state.last_esc_at = None;
+    if state.editor_owns_input() {
+        return;
+    }
+    if mirrors_shell_input(state) {
+        state.prompt.on_held_escape();
+    }
+    shell.send(b"\x1b");
+}
+
+fn interrupt_running(key: &KeyEvent, state: &mut AppState, shell: &mut ShellInput<'_>) {
+    note_interrupt(state);
+    if mirrors_shell_input(state) {
+        state.prompt.on_key(key);
+    }
+    shell.send(&[ETX]);
+}
+
+// F2 bypasses the queue editor, but still edits the same idle shell line. The
+// line is also still idle if a prompt hook caused an unconfirmed start.
+fn mirrors_shell_input(state: &AppState) -> bool {
+    state.unconfirmed_bash_start
+        || (state.shell_state == ShellState::AtPrompt
+            && state.queue_supported
+            && !state.auto_passthrough)
+}
+
+fn line_submitted(state: &mut AppState) {
+    if state.unconfirmed_bash_start {
+        // A command runs either way. If one already does, keep its modes.
+        state.unconfirmed_bash_start = false;
+    } else if !state.manual_passthrough || state.pending_bash_exit.is_some() {
+        // After F2 at a finished prompt, further keys reach the shell anyway,
+        // so wait for the shell to say whether the line ran anything.
+        mark_command_started(state);
+    }
 }
 
 fn is_ctrl_x(key: &KeyEvent) -> bool {
@@ -487,13 +530,12 @@ pub(super) fn handle_paste(text: String, state: &mut AppState, shell: &mut Shell
         // markers when the child explicitly enabled paste mode; otherwise a
         // plain `read`, password prompt, or simple REPL would receive the
         // markers as literal input.
-        let submitted_prompt_line =
-            if state.shell_state == ShellState::AtPrompt && !state.effective_passthrough() {
-                state.prompt.on_paste(&text, state.child.bracketed_paste)
-            } else {
-                state.prompt.invalidate();
-                None
-            };
+        let submitted_prompt_line = if mirrors_shell_input(state) {
+            state.prompt.on_paste(&text, state.child.bracketed_paste)
+        } else {
+            state.prompt.invalidate();
+            None
+        };
         if state.child.bracketed_paste {
             shell.send(&[b"\x1b[200~", text.as_bytes(), b"\x1b[201~"].concat());
         } else {
@@ -510,7 +552,7 @@ pub(super) fn handle_paste(text: String, state: &mut AppState, shell: &mut Shell
             .as_deref()
             .is_some_and(is_likely_complete_shell_command)
         {
-            mark_command_started(state);
+            line_submitted(state);
         }
         return;
     }

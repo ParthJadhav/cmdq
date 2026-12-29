@@ -114,10 +114,22 @@ struct AppState {
     /// Readline can write back a stale PTY size while preparing Bash's prompt.
     wait_for_bash_prompt: bool,
     pending_bash_exit: Option<Option<i32>>,
+    /// The prompt being drawn after `pending_bash_exit` reported its start.
+    /// Ctrl-C makes Bash report it again.
+    bash_prompt_started: bool,
+    /// Bash reported a start while `pending_bash_exit` still waits, or Ctrl-C
+    /// followed one. If more of the prompt follows, no command is running.
+    unconfirmed_bash_start: bool,
+    /// Bash's prompt ended with a submitted line still to be read. If that
+    /// line runs nothing, the next prompt continues the queue, with no known
+    /// result to follow.
+    bash_line_pending: bool,
     queue: Queue,
     editor: LineEditor,
     shell_state: ShellState,
     manual_passthrough: bool,
+    // Bash, unlike zsh and fish, reports a command end for Ctrl-C on an idle line.
+    interrupted_prompt: bool,
     /// The running program owns the whole terminal (alt-screen, mouse
     /// capture, direct tty input), so the panel and queue step aside.
     auto_passthrough: bool,
@@ -336,6 +348,7 @@ impl AppState {
     }
 
     fn toggle_manual_passthrough(&mut self) {
+        self.interrupted_prompt = false;
         self.manual_passthrough = !self.manual_passthrough;
         let msg = if self.manual_passthrough {
             "Typing into running program — F2 returns to queue"
@@ -455,10 +468,14 @@ pub fn run_with_config_exit_status(cfg: AppConfig, config: Config) -> Result<u32
         queue_supported,
         wait_for_bash_prompt: shell_kind == ShellKind::Bash,
         pending_bash_exit: None,
+        bash_prompt_started: false,
+        unconfirmed_bash_start: false,
+        bash_line_pending: false,
         queue,
         editor: LineEditor::new(),
         shell_state: ShellState::Unknown,
         manual_passthrough: false,
+        interrupted_prompt: false,
         auto_passthrough: false,
         child: ChildModes::default(),
         force_queue: false,

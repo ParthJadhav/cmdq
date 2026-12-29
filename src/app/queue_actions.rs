@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use super::lifecycle::{ShellInput, dispatch_next_eligible};
+use super::lifecycle::{ShellInput, dispatch_next_eligible, pause_if_prompt_occupied};
 use super::queue_sync::{current_shell_cwd, resume_cwd_warning_for_current_shell};
 use super::status::RESUME_CWD_CONFIRM_WINDOW;
 use super::{AppState, ShellState};
@@ -17,6 +17,9 @@ pub(super) fn toggle_queue_pause(state: &mut AppState, shell: &mut ShellInput<'_
         return;
     }
     if was_paused && !state.queue.is_empty() {
+        if pause_if_prompt_occupied(state, state.queue_predecessor_exit) {
+            return;
+        }
         state.resume_cwd_warning = resume_cwd_warning_for_current_shell(state);
         if state.resume_cwd_warning.is_none() {
             state.resume_cwd_confirmation_started_at = None;

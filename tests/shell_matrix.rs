@@ -215,6 +215,19 @@ impl Session {
             }
         }
     }
+    /// Clear the shell's line. A busy shell can miss a Ctrl-C, for example
+    /// during the resize from F2, so press it again like a user would. Only
+    /// Bash reports that it worked; the others get every press.
+    fn clear_line(&mut self) {
+        let reported = b"\x1b]133;D;1";
+        for _ in 0..3 {
+            self.send(b"\x03");
+            self.drain(Duration::from_millis(500));
+            if self.output.windows(reported.len()).any(|w| w == reported) {
+                break;
+            }
+        }
+    }
     fn file(&self, name: &str) -> PathBuf {
         self.dir.path().join(name)
     }
@@ -1131,4 +1144,253 @@ fn interrupt_resize_and_recover_in_all_shells() {
         s.expect_file("queued", "queued");
         s.expect_file("resized", "resized");
     }
+}
+
+#[test]
+fn bash_occupied_prompt_preserves_line_until_explicit_resume() {
+    // Shell setup, keys left at the prompt, keys that finish the line, result.
+    for (setup, unfinished, finish, line) in [
+        ("", "echo prefix ", "suffix > line", "prefix suffix\n"),
+        // A recalled pipeline waits for its next line.
+        ("echo prefix", "\x1b[A |\r", "cat > line", "prefix\n"),
+        // Rebound history keys leave the recalled text in place.
+        (
+            r#"bind '"\e[B": beginning-of-line'; history -s 'echo prefix '"#,
+            "\x1b[A\x1b[B\x15",
+            "\x05suffix > line",
+            "prefix suffix\n",
+        ),
+        // Alt-F stops before '#', so Ctrl-U removes only the x.
+        ("", "x#comment\x01\x1bf\x15", "echo > line a", "a#comment\n"),
+        // Without an interrupt key, quoted Ctrl-C is ordinary text.
+        (
+            "stty intr undef",
+            "echo prefix \x16\x03",
+            "\x7fsuffix > line",
+            "prefix suffix\n",
+        ),
+    ] {
+        let Some(mut s) = Session::new("bash") else {
+            return;
+        };
+        if !setup.is_empty() {
+            s.command(setup);
+            s.expect_prompt_after(b"\x1b]133;D;0;cmdq=1");
+        }
+        let path = s.queue_path();
+        let paused = |q: &cmdq::queue::Queue| {
+            q.paused && q.len() == 1 && q.items()[0].command == "printf ran > queued"
+        };
+        s.send(format!("{unfinished}\x11printf ran > queued\r\x18\x18").as_bytes());
+        s.expect_queue(&path, paused);
+        s.command(&format!("\x1bOQ{finish}")); // F2, then the rest of the line.
+        s.expect_file("line", line);
+        s.expect_prompt_after(b"\x1b]133;D;0;cmdq=1");
+        s.expect_queue(&path, paused);
+        assert!(!s.file("queued").exists());
+        s.send(b"\x18");
+        s.expect_file("queued", "ran");
+        s.expect_queue(&path, |q| q.is_empty());
+    }
+}
+
+#[test]
+fn bash_clear_occupied_prompt_then_resume() {
+    // Ctrl-C then Ctrl-X, each after F2 or straight from the queue.
+    for (focus, resume) in [("\x1bOQ", "\x1bOQ\x18"), ("", "\x18")] {
+        let Some(mut s) = Session::new("bash") else {
+            return;
+        };
+        let path = s.queue_path();
+        s.send(b"echo prefix \x11printf ran > queued\r\x18");
+        s.expect_queue(&path, |q| q.paused && q.len() == 1);
+        s.expect("shell line is unfinished · finish it or Ctrl-C to clear".as_bytes());
+        s.output.clear();
+        s.send(focus.as_bytes());
+        s.clear_line();
+        // The resize from F2 can redraw the old prompt first. The new one is
+        // ready at its end marker. The status is 1 in Bash 3.2, 130 in later ones.
+        s.expect_prompt_after(b"\x1b]133;D;1");
+        s.expect(b"\x1b]133;B;cmdq=1");
+        s.send(resume.as_bytes());
+        s.expect_file("queued", "ran");
+        s.expect_queue(&path, |q| q.is_empty());
+    }
+}
+
+#[test]
+fn command_after_clearing_the_shell_line_returns_to_the_queue() {
+    for shell in ["zsh", "fish"] {
+        let Some(mut s) = Session::new(shell) else {
+            continue;
+        };
+        let path = s.queue_path();
+        s.send(b"echo prefix \x11printf ran > queued\r\x18");
+        s.expect_queue(&path, |q| q.paused && q.len() == 1);
+        s.send(b"\x1bOQ"); // F2
+        s.clear_line();
+        s.command("echo done > line");
+        s.expect_file("line", "done\n");
+        s.expect_prompt_after(b"\x1b]133;D;0;cmdq=1");
+        s.send(b"\x18"); // The queue has the keyboard again.
+        s.expect_file("queued", "ran");
+        s.expect_queue(&path, |q| q.is_empty());
+    }
+}
+
+#[test]
+fn bash_separate_escape_after_f2_keeps_recalled_text_out_of_the_queue() {
+    // Longer than the reader waits to join Escape with the next key. The
+    // second pause also outlasts the wait for a double Escape.
+    for pause in [100, 600] {
+        let Some(mut s) = Session::new("bash") else {
+            return;
+        };
+        let path = s.queue_path();
+        s.command("echo hello");
+        s.expect_prompt_after(b"\x1b]133;D;0;cmdq=1");
+        s.send(b"\x11printf ran > queued\r\x1bOQ\x1b"); // Ctrl-Q, F2, Escape
+        s.drain(Duration::from_millis(pause));
+        s.output.clear();
+        s.send(b".\x7f"); // Recall "hello", then delete its last letter.
+        s.expect(b"hell");
+        s.send(b"\x1bOQ\x18"); // F2, Ctrl-X
+        s.expect_queue(&path, |q| q.paused && q.len() == 1);
+        s.command("\x1bOQ\x01echo \x05 > line"); // F2, then finish the line.
+        s.expect_file("line", "hell\n");
+        s.expect_prompt_after(b"\x1b]133;D;0;cmdq=1");
+        assert!(!s.file("queued").exists());
+        s.expect_queue(&path, |q| q.paused && q.len() == 1);
+        s.send(b"\x18");
+        s.expect_file("queued", "ran");
+        s.expect_queue(&path, |q| q.is_empty());
+    }
+}
+
+#[test]
+fn bash_queue_advances_with_a_hook_after_the_prompt_markers() {
+    let Some(mut s) = Session::new("bash") else {
+        return;
+    };
+    s.command(r#"PROMPT_COMMAND="$PROMPT_COMMAND; history -a""#);
+    s.expect_prompt_after(b"\x1b]133;D;0;cmdq=1");
+    let path = s.queue_path();
+    s.command("sleep 1");
+    s.send(b"printf one > one\rprintf two > two\r");
+    s.expect_file("one", "one");
+    s.expect_file("two", "two");
+    s.expect_queue(&path, |q| q.is_empty() && !q.paused);
+}
+
+#[test]
+fn bash_prompt_tool_that_drops_the_end_marker_keeps_the_keyboard() {
+    let Some(mut s) = Session::new("bash") else {
+        return;
+    };
+    // Prompt tools such as starship run the old hooks, then replace PS1.
+    s.command(
+        r#"old=$PROMPT_COMMAND; f() { eval "$old"; PS1='MATRIX> '; }; history -s 'sleep 2'; PROMPT_COMMAND=f"#,
+    );
+    s.expect_prompt_after(b"\x1b]133;D;0;cmdq=1");
+    let path = s.queue_path();
+    // Recalled command: only Bash's own marker says that it started.
+    s.send(b"\x1b[A\r");
+    s.expect(b"\x1b]133;C;cmdq=1");
+    s.output.clear();
+    s.send(b"pwd\r");
+    s.expect_queue(&path, |q| q.len() == 1);
+    s.expect_prompt_after(b"\x1b]133;D;0;cmdq=1");
+    // Neither line runs anything, so Bash only reports the next prompt.
+    for (index, line) in ["echo )", "# note"].iter().enumerate() {
+        s.command(line);
+        s.expect_prompt_after(b"\x1b]133;A;cmdq=1");
+        let file = format!("typed{index}");
+        s.command(&format!("echo {file} > {file}"));
+        s.expect_file(&file, &format!("{file}\n"));
+        s.expect_prompt_after(b"\x1b]133;D;0;cmdq=1");
+    }
+}
+
+#[test]
+fn bash_line_read_ahead_without_an_end_marker_keeps_the_queue() {
+    let Some(mut s) = Session::new("bash") else {
+        return;
+    };
+    s.command(
+        r#"bind 'set enable-bracketed-paste off'; old=$PROMPT_COMMAND; f() { eval "$old"; PS1='MATRIX> '; }; PROMPT_COMMAND=f"#,
+    );
+    s.expect_prompt_after(b"\x1b]133;D;0;cmdq=1");
+    let path = s.queue_path();
+    // Bash reads the second line from the terminal after the first one ends.
+    s.send(b"\x1b[200~true\nsleep 2\n\x1b[201~");
+    s.expect_prompt_after(b"\x1b]133;D;0;cmdq=1");
+    s.expect(b"\x1b]133;C;cmdq=1");
+    s.send(b"pwd\r");
+    s.expect_queue(&path, |q| q.len() == 1);
+}
+
+#[test]
+fn continuation_line_after_f2_keeps_the_queue_until_the_construct_ends() {
+    // Alt-S makes the queued command conditional.
+    for (shell, open, close, chain) in [
+        ("bash", "echo hi; if true", "then echo done > line; fi", ""),
+        (
+            "bash",
+            "echo hi; if true",
+            "then echo done > line; fi",
+            "\x1bs",
+        ),
+        (
+            "zsh",
+            "echo hi; if true",
+            "then echo done > line; fi",
+            "\x1bs",
+        ),
+        ("fish", "begin", "echo done > line; end", "\x1bs"),
+    ] {
+        let Some(mut s) = Session::new(shell) else {
+            continue;
+        };
+        let path = s.queue_path();
+        // Ctrl-Q, F2, open the construct, F2, Ctrl-X.
+        s.send(format!("\x11printf ran > queued{chain}\r\x1bOQ{open}\r\x1bOQ\x18").as_bytes());
+        s.expect_queue(&path, |q| q.paused && q.len() == 1);
+        s.command(&format!("\x1bOQ{close}"));
+        s.expect_file("line", "done\n");
+        s.expect_prompt_after(b"\x1b]133;D;0;cmdq=1");
+        assert!(!s.file("queued").exists());
+        s.send(b"\x18");
+        s.expect_file("queued", "ran");
+        s.expect_queue(&path, |q| q.is_empty());
+    }
+}
+
+#[test]
+fn bash_ctrl_c_in_a_prompt_hook_after_a_submitted_line_keeps_the_queue_usable() {
+    let Some(mut s) = Session::new("bash") else {
+        return;
+    };
+    // The hook is slow once `slow` exists, and says when it is running.
+    s.command(
+        r#"PROMPT_COMMAND="${PROMPT_COMMAND%_cmdq_prompt_end}"$'[[ ! -e slow ]] || { rm slow; echo HOOK; sleep 3; }\n_cmdq_prompt_end'"#,
+    );
+    s.expect_prompt_after(b"\x1b]133;D;0;cmdq=1");
+    let path = s.queue_path();
+    s.command("sleep 1; : > slow");
+    s.expect(b"\x1b]133;C;cmdq=1");
+    s.send(b"printf ran > queued\r");
+    s.expect_queue(&path, |q| q.len() == 1);
+    s.expect(b"HOOK");
+    s.output.clear();
+    s.send(b"echo typed > typed\r");
+    s.drain(Duration::from_millis(200));
+    s.send(b"\x03");
+    s.expect_queue(&path, |q| q.paused && q.len() == 1);
+    s.expect(b"MATRIX> ");
+    // Longer than the wait before a running command's terminal mode counts.
+    s.drain(Duration::from_millis(500));
+    s.send(b"\x18");
+    s.expect_file("queued", "ran");
+    s.expect_queue(&path, |q| q.is_empty());
+    assert!(!s.file("typed").exists());
 }
