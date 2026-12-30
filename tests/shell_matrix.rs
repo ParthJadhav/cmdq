@@ -359,6 +359,174 @@ fn resume_runs_conditional_after_success_while_paused() {
     }
 }
 
+#[test]
+fn queued_cd_carries_the_waiting_commands_in_all_shells() {
+    for shell in ["bash", "zsh", "fish"] {
+        let Some(mut s) = Session::new(shell) else {
+            continue;
+        };
+        let queue = s.queue_path();
+        // Shells may report the resolved path of a symlinked temp folder.
+        let root = s.dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("project")).unwrap();
+        std::fs::create_dir(root.join("other")).unwrap();
+        let line = |path: &Path| format!("{}\n", path.display());
+
+        let hold = |s: &mut Session, name: &str| {
+            let gate = root.join(name);
+            s.command(&format!(
+                "sh -c 'until test -f \"{}\"; do sleep 0.02; done'",
+                gate.display()
+            ));
+            s.expect(b"\x1b]133;C;cmdq=1");
+            gate
+        };
+
+        // The held command and both queued ones have ended.
+        let settle = |s: &mut Session| {
+            for _ in 0..3 {
+                s.expect_prompt_after(b"\x1b]133;D;");
+            }
+            s.drain(Duration::from_millis(150));
+        };
+
+        let gate = hold(&mut s, "release-cd");
+        s.send(b"cd project\r");
+        s.send(b"pwd -P > ../moved\r");
+        s.expect_queue(&queue, |q| q.len() == 2);
+        std::fs::write(gate, b"").unwrap();
+        s.expect_file("moved", &line(&root.join("project")));
+        s.expect_queue(&queue, |q| !q.paused && q.is_empty());
+        settle(&mut s);
+
+        let gate = hold(&mut s, "release-failed-cd");
+        s.send(b"cd missing\r");
+        s.send(b"pwd -P > ../stayed\r");
+        s.expect_queue(&queue, |q| q.len() == 2);
+        std::fs::write(gate, b"").unwrap();
+        s.expect_file("stayed", &line(&root.join("project")));
+        s.expect_queue(&queue, |q| !q.paused && q.is_empty());
+        settle(&mut s);
+
+        // A `cd` typed at the prompt is the user's own, so the queue asks.
+        s.send(b"\x11pwd -P > ../asked\r\x11");
+        s.expect_queue(&queue, |q| q.len() == 1);
+        s.command("cd ../other");
+        s.expect(b"Ctrl-X to run here");
+        s.expect_queue(&queue, |q| q.paused && q.len() == 1);
+        assert!(!s.file("asked").exists(), "{shell}: ran after a manual cd");
+    }
+}
+
+/// The shell's editor takes the first Enter for a continuation line. Nothing
+/// was typed ahead, so the queue must still recognize its own `cd`.
+#[test]
+fn queued_cd_carries_commands_behind_a_two_line_command_in_all_shells() {
+    for shell in ["bash", "zsh", "fish"] {
+        let Some(mut s) = Session::new(shell) else {
+            continue;
+        };
+        let queue = s.queue_path();
+        let root = s.dir.path().canonicalize().unwrap();
+        let project = root.join("project");
+        std::fs::create_dir(&project).unwrap();
+
+        s.command("sh -c 'until test -f release; do sleep 0.02; done' \\");
+        s.drain(Duration::from_millis(300));
+        s.command("2>/dev/null");
+        s.expect(b"\x1b]133;C;cmdq=1");
+        s.send(b"cd project\r");
+        s.send(b"pwd -P > ../moved\r");
+        s.expect_queue(&queue, |q| q.len() == 2);
+        std::fs::write(root.join("release"), b"").unwrap();
+        s.expect_file("moved", &format!("{}\n", project.display()));
+        s.expect_queue(&queue, |q| !q.paused && q.is_empty());
+    }
+}
+
+/// Zsh only starts a new prompt after a syntax error. Fish reports nothing and
+/// keeps the line in its editor. Bash is left out: it can report the line as a
+/// failed command, and then the queue moves on before anyone types a `cd`.
+#[test]
+fn manual_cd_after_a_rejected_queued_line_pauses_in_zsh_and_fish() {
+    for shell in ["zsh", "fish"] {
+        // The rejected line is sent when a command ends, or by Ctrl-X at an
+        // idle prompt.
+        for idle in [false, true] {
+            let Some(mut s) = Session::new(shell) else {
+                continue;
+            };
+            let queue = s.queue_path();
+            std::fs::create_dir(s.file("other")).unwrap();
+            let gate = s.file("release");
+            if idle {
+                s.send(b"\x11");
+            } else {
+                s.command(&format!(
+                    "sh -c 'until test -f \"{}\"; do sleep 0.02; done'",
+                    gate.display()
+                ));
+                s.expect(b"\x1b]133;C;cmdq=1");
+            }
+            s.send(b"echo )\r");
+            s.send(b"pwd > ../asked\r");
+            s.expect_queue(&queue, |q| q.len() == 2);
+            if idle {
+                s.send(b"\x18");
+            } else {
+                std::fs::write(gate, b"").unwrap();
+            }
+            s.expect_queue(&queue, |q| !q.paused && q.len() == 1);
+            // Let the shell print its error, which differs between versions.
+            s.drain(Duration::from_millis(500));
+
+            s.command("\x15cd other");
+            s.expect(b"Ctrl-X to run here");
+            s.expect_queue(&queue, |q| q.paused && q.len() == 1);
+            assert!(!s.file("asked").exists(), "{shell}: ran after a manual cd");
+        }
+    }
+}
+
+/// The running program never reads the line, so the shell runs it ahead of the
+/// command the queue sends next. That also goes for a program that seems to ask
+/// for input: cmdq only guesses that from its output.
+#[test]
+fn cd_typed_ahead_of_the_queue_pauses_in_all_shells() {
+    for shell in ["bash", "zsh", "fish"] {
+        for seems_to_ask in [false, true] {
+            let Some(mut s) = Session::with_short_panel_delay(shell) else {
+                continue;
+            };
+            let queue = s.queue_path();
+            std::fs::create_dir(s.file("other")).unwrap();
+            // "Port: " is split so that the echoed command does not match it.
+            s.command(
+                "sh -c 'until test -f ask; do sleep 0.02; done; printf \"Port%s\" \": \"; \
+                 until test -f release; do sleep 0.02; done'",
+            );
+            s.expect(b"\x1b]133;C;cmdq=1");
+            s.drain(PANEL_WAIT);
+            s.send(b"echo first\r");
+            s.send(b"pwd > ../asked\r");
+            s.expect_queue(&queue, |q| q.len() == 2);
+            if seems_to_ask {
+                std::fs::write(s.file("ask"), b"").unwrap();
+                s.expect(b"Port: ");
+                s.send(b"cd other\r");
+            } else {
+                s.send(b"\x1bOQcd other\r\x1bOQ"); // F2 before and after
+                std::fs::write(s.file("ask"), b"").unwrap();
+            }
+            s.drain(Duration::from_millis(100));
+            std::fs::write(s.file("release"), b"").unwrap();
+            s.expect(b"Ctrl-X to run here");
+            s.expect_queue(&queue, |q| q.paused && q.len() == 1);
+            assert!(!s.file("asked").exists(), "{shell}: ran after a manual cd");
+        }
+    }
+}
+
 fn queue_lifecycle(shell: &str) {
     let Some(mut s) = Session::new(shell) else {
         return;

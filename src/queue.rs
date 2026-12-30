@@ -255,6 +255,37 @@ impl Queue {
         })
     }
 
+    /// Move the items queued from `from`, and the queue itself, to `to`.
+    /// Changes this queue, the last state seen on disk and the file alike, so
+    /// what other sessions wrote still merges later as their change, and items
+    /// they removed don't look edited here. On error nothing moves.
+    pub fn move_origin_cwd(
+        &mut self,
+        path: &Path,
+        from: &Path,
+        to: &Path,
+        known_items: &mut [QueueItem],
+    ) -> Result<()> {
+        let move_origin = |origin: &mut Option<PathBuf>| {
+            if origin.as_deref() == Some(from) {
+                *origin = Some(to.to_path_buf());
+            }
+        };
+        with_queue_file_lock(path, || {
+            let mut disk = Self::read_disk_snapshot(path)?;
+            for item in &mut disk.items {
+                move_origin(&mut item.origin_cwd);
+            }
+            move_origin(&mut disk.origin_cwd);
+            disk.save_snapshot_unlocked(path)
+        })?;
+        for item in self.items.iter_mut().chain(known_items) {
+            move_origin(&mut item.origin_cwd);
+        }
+        move_origin(&mut self.origin_cwd);
+        Ok(())
+    }
+
     pub fn sync_from_disk(
         &mut self,
         path: &Path,
@@ -278,17 +309,7 @@ impl Queue {
         known_paused: bool,
     ) -> Result<bool> {
         with_queue_file_lock(path, || {
-            let disk = match std::fs::read(path) {
-                Ok(bytes) => serde_json::from_slice::<Self>(&bytes)
-                    .with_context(|| format!("parsing queue file {}", path.display()))?,
-                Err(e) if e.kind() == ErrorKind::NotFound => Self::default(),
-                Err(e) => {
-                    return Err(e)
-                        .with_context(|| format!("reading queue file {}", path.display()));
-                }
-            };
-            let mut disk = disk;
-            disk.backfill_item_origins();
+            let disk = Self::read_disk_snapshot(path)?;
             Ok(disk.paused != known_paused || disk.item_snapshot() != known_items)
         })
     }
@@ -422,6 +443,20 @@ impl Queue {
         merge.unseen_items = item_merge.unseen_items;
         merge.item_conflicts = item_merge.conflicts;
         Ok(merge)
+    }
+
+    /// The queue on disk; a missing file is an empty queue.
+    fn read_disk_snapshot(path: &Path) -> Result<Self> {
+        let mut disk = match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice::<Self>(&bytes)
+                .with_context(|| format!("parsing queue file {}", path.display()))?,
+            Err(e) if e.kind() == ErrorKind::NotFound => Self::default(),
+            Err(e) => {
+                return Err(e).with_context(|| format!("reading queue file {}", path.display()));
+            }
+        };
+        disk.backfill_item_origins();
+        Ok(disk)
     }
 
     fn read_disk_snapshot_for_merge(&self, path: &Path, merge: &mut SaveMerge) -> Result<Self> {

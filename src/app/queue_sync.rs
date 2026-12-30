@@ -156,6 +156,41 @@ pub(super) fn save_queue_if_dirty(state: &mut AppState) {
     }
 }
 
+/// A command the queue sent from `from` has ended. If it changed directory,
+/// the items queued from `from` follow it. Returns false when that could not
+/// be saved; the queue is then paused with its items unmoved.
+pub(super) fn follow_dispatched_cd(state: &mut AppState, from: &Path) -> bool {
+    let Some(current) = current_shell_cwd(state).cloned() else {
+        return true;
+    };
+    if current == from || state.queue.is_empty() {
+        return true;
+    }
+    let queue_path = state.queue_path.clone();
+    match state
+        .queue
+        .move_origin_cwd(&queue_path, from, &current, &mut state.queue_known_items)
+    {
+        Ok(()) => {
+            if !state.queue.paused {
+                // Merge other sessions' changes before the next dispatch. A
+                // paused queue leaves that to the regular sync, which waits
+                // for an open edit: the edit refers to its item by position.
+                state.queue_dirty = true;
+            }
+            true
+        }
+        Err(e) => {
+            if !state.queue.paused {
+                state.queue.paused = true;
+                state.queue_dirty = true;
+            }
+            state.set_status(format!("queue sync failed; queue paused: {e}"));
+            false
+        }
+    }
+}
+
 /// Show a queue file error once; retries keep failing silently until the
 /// error changes or the file works again.
 fn report_queue_error(state: &mut AppState, context: &str, error: &anyhow::Error) {

@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::key_encoding::encode_key_for_pty;
-use super::lifecycle::{ShellInput, dispatch_next_eligible, mark_command_started};
+use super::lifecycle::{
+    ShellInput, dispatch_next_eligible, forget_typed_ahead_if_idle, mark_command_started,
+};
 use super::queue_actions::{
     clear_queue, restore_removed_commands, toggle_queue_pause, withdraw_pending_clear,
 };
@@ -280,11 +282,12 @@ pub(super) fn handle_key(
         if bytes.contains(&ETX) {
             state.last_sigint_at = Some(Instant::now());
         }
+        let past_last_line = shell.is_past_last_line(state);
         if !bytes.is_empty() {
             shell.send(&bytes);
         }
         if key.code == KeyCode::Enter || has_line_break(&bytes) {
-            forget_queue_predecessor_at_prompt(state);
+            note_typed_line(state, &bytes, past_last_line);
         }
         if (was_child_input || was_any_key_prompt)
             && (matches!(key.code, KeyCode::Enter)
@@ -497,9 +500,10 @@ pub(super) fn handle_paste(text: String, state: &mut AppState, shell: &mut Shell
         if state.child.bracketed_paste {
             shell.send(&[b"\x1b[200~", text.as_bytes(), b"\x1b[201~"].concat());
         } else {
+            let past_last_line = shell.is_past_last_line(state);
             shell.send(text.as_bytes());
             if has_line_break(text.as_bytes()) {
-                forget_queue_predecessor_at_prompt(state);
+                note_typed_line(state, text.as_bytes(), past_last_line);
             }
         }
         if state.child_input_active && (text.contains('\n') || text.contains('\r')) {
@@ -529,10 +533,33 @@ fn has_line_break(bytes: &[u8]) -> bool {
 /// unknown status until a command-end marker arrives. Other keys can submit a
 /// line too; the next prompt marker covers those, but a slow prompt must not
 /// leave the old status usable after Enter.
-fn forget_queue_predecessor_at_prompt(state: &mut AppState) {
-    if state.shell_state == ShellState::AtPrompt {
+///
+/// If a line the queue sent has not started by now, the shell rejected it. Fish
+/// reports nothing for that, so a `cd` typed next would pass for the queue's.
+/// So would one the shell reads later, just before a line the queue sends.
+///
+/// `past_last_line` is [`ShellInput::is_past_last_line`] from before this line
+/// was sent. Enter may only have assumed that the last line started a command.
+fn note_typed_line(state: &mut AppState, bytes: &[u8], past_last_line: bool) {
+    let at_prompt = past_last_line || state.shell_state == ShellState::AtPrompt;
+    if at_prompt {
         state.queue_predecessor_exit = None;
     }
+    if state.line_awaits_start {
+        state.dispatched_from = None;
+    }
+    if past_last_line {
+        state.line_awaits_start = false;
+    }
+    forget_typed_ahead_if_idle(state);
+    // A running program may leave the line for the shell, even one that seems
+    // to ask for input: that is only a guess from its output.
+    let several_lines = has_line_break(bytes.trim_ascii_end());
+    if state.line_awaits_start || several_lines || !at_prompt {
+        state.typed_ahead = true;
+    }
+    state.line_awaits_start |= at_prompt;
+    state.output_since_line = false;
 }
 
 fn normalize_queue_paste(text: &str) -> String {

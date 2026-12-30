@@ -101,6 +101,11 @@ fn make_state() -> AppState {
         last_exit_code: None,
         queue_predecessor_exit: None,
         prompt_follows_command_end: false,
+        dispatched_from: None,
+        line_awaits_start: false,
+        output_since_line: false,
+        typed_ahead: false,
+        prompt_since: None,
         last_esc_at: None,
         activity: None,
         recovery: Vec::new(),
@@ -489,6 +494,267 @@ fn command_end_pauses_before_dispatch_when_shell_cwd_changed() {
     assert!(!state.queue.paused);
     assert!(state.queue.is_empty());
     assert_eq!(&*buf.lock().unwrap(), b"echo keep-me\n");
+}
+
+/// A state whose queue just sent `cd /tmp/next` from `/tmp/start`, with
+/// `waiting` (command, origin) items saved behind it.
+fn state_after_dispatching_cd(waiting: &[(&str, &str)]) -> (AppState, Shell) {
+    let mut s = make_state();
+    s.shell_cwd = Some(PathBuf::from("/tmp/start"));
+    s.queue.set_origin_cwd("/tmp/start");
+    s.queue.push("cd /tmp/next", false);
+    for (command, origin) in waiting {
+        s.queue
+            .push_with_origin(*command, false, Some(PathBuf::from(origin)));
+    }
+    s.queue_dirty = true;
+    let mut w: Shell = Box::new(std::io::sink());
+    assert!(handle_command_end(&mut s, Some(0), &mut w));
+    (s, w)
+}
+
+#[test]
+fn queued_cd_moves_only_items_from_its_starting_directory() {
+    let (mut s, mut w) = state_after_dispatching_cd(&[
+        ("echo moved", "/tmp/start"),
+        ("echo foreign", "/tmp/elsewhere"),
+    ]);
+    // Pausing while the `cd` runs does not stop the items from moving.
+    s.queue.paused = true;
+    s.queue_dirty = true;
+    s.shell_cwd = Some(PathBuf::from("/tmp/next"));
+    assert!(!handle_command_end(&mut s, Some(0), &mut w));
+    assert!(s.queue.paused);
+    let saved = Queue::load_or_default(&s.queue_path);
+    assert_eq!(saved.items(), s.queue.items());
+    assert_eq!(saved.origin_cwd(), Some(Path::new("/tmp/next")));
+
+    s.queue.paused = false;
+    s.queue_dirty = true;
+    assert!(dispatch_next_eligible(&mut s, Some(0), &mut w));
+    assert!(!handle_command_end(&mut s, Some(0), &mut w));
+    assert!(s.queue.paused);
+    assert_eq!(s.queue.front().unwrap().command, "echo foreign");
+    assert!(s.status.contains("/tmp/elsewhere"), "{}", s.status);
+}
+
+#[test]
+fn queued_cd_does_not_revive_items_removed_by_another_session() {
+    let (mut s, mut w) =
+        state_after_dispatching_cd(&[("echo removed", "/tmp/start"), ("echo kept", "/tmp/start")]);
+    let mut other = Queue::load_or_default(&s.queue_path);
+    let removed = other.front().unwrap().id;
+    other.remove(removed);
+    other.save(&s.queue_path).unwrap();
+
+    s.shell_cwd = Some(PathBuf::from("/tmp/next"));
+    assert!(handle_command_end(&mut s, Some(0), &mut w));
+    assert!(s.status.contains("echo kept"), "{}", s.status);
+    assert!(s.queue.is_empty());
+}
+
+#[test]
+fn queued_cd_leaves_an_open_edit_on_its_item() {
+    // Another session removes the item before the edited one, or that item.
+    for (removed, expected) in [
+        (0, vec!["echo edited", "echo last"]),
+        (1, vec!["echo first", "echo edited", "echo last"]),
+    ] {
+        let (mut s, mut w) = state_after_dispatching_cd(&[
+            ("echo first", "/tmp/start"),
+            ("echo second", "/tmp/start"),
+            ("echo last", "/tmp/start"),
+        ]);
+        s.force_queue = true;
+        s.queue.paused = true;
+        s.queue_dirty = true;
+        save_queue_if_dirty(&mut s);
+        s.editor.load_for_edit(1, "echo edited", false);
+        let mut other = Queue::load_or_default(&s.queue_path);
+        other.remove(other.items()[removed].id);
+        other.save(&s.queue_path).unwrap();
+
+        s.shell_cwd = Some(PathBuf::from("/tmp/next"));
+        assert!(!handle_command_end(&mut s, Some(0), &mut w));
+        save_queue_if_dirty(&mut s);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        handle_key(enter, &mut s, &mut w);
+        save_queue_if_dirty(&mut s);
+
+        let saved = Queue::load_or_default(&s.queue_path);
+        let mut commands: Vec<_> = saved.items().iter().map(|it| &*it.command).collect();
+        commands.sort_by_key(|command| expected.iter().position(|it| it == command));
+        assert_eq!(commands, expected);
+        for item in saved.items() {
+            assert_eq!(item.origin_cwd.as_deref(), Some(Path::new("/tmp/next")));
+        }
+    }
+}
+
+#[test]
+fn queued_cd_pauses_when_the_move_cannot_be_saved() {
+    let (mut s, mut w) = state_after_dispatching_cd(&[("echo waiting", "/tmp/start")]);
+    let saved_path = s.queue_path.clone();
+    let blocker = tempfile::NamedTempFile::new().unwrap();
+    s.queue_path = blocker.path().join("queue.json");
+    s.shell_cwd = Some(PathBuf::from("/tmp/next"));
+    assert!(!handle_command_end(&mut s, Some(0), &mut w));
+    assert!(s.queue.paused);
+    assert!(s.queue_dirty);
+    assert_eq!(s.queue.len(), 1);
+    assert!(
+        s.status.contains("queue sync failed; queue paused"),
+        "{}",
+        s.status
+    );
+
+    // The items did not move, so resuming asks before it runs them.
+    s.queue_path = saved_path;
+    s.shell_state = ShellState::AtPrompt;
+    toggle_queue_pause(&mut s, &mut w);
+    assert!(s.queue.paused);
+    toggle_queue_pause(&mut s, &mut w);
+    assert!(s.queue.is_empty());
+}
+
+#[test]
+fn cd_after_a_rejected_queued_line_still_pauses() {
+    let (mut s, mut w) = state_after_dispatching_cd(&[("echo waiting", "/tmp/start")]);
+    let (_, mut screen) = bash_state_and_screen();
+    s.shell_kind = ShellKind::Zsh;
+    // The prompt that follows the end of the command before the queued one,
+    // then the prompt that shows the shell rejected the queued line.
+    s.prompt_follows_command_end = true;
+    let prompt = osc133::Event::PromptStart;
+    handle_osc_event(prompt.clone(), &mut s, &mut screen, &mut w).unwrap();
+    assert!(s.dispatched_from.is_some());
+    handle_osc_event(prompt, &mut s, &mut screen, &mut w).unwrap();
+
+    s.shell_cwd = Some(PathBuf::from("/tmp/next"));
+    assert!(!handle_command_end(&mut s, Some(0), &mut w));
+    assert!(s.queue.paused);
+    assert!(s.status.contains("Ctrl-X to run here"), "{}", s.status);
+}
+
+/// Fish stays in its line editor after a syntax error: no marker follows.
+#[test]
+fn cd_after_a_queued_line_fish_rejected_silently_still_pauses() {
+    // Sent as a command ended, the prompt marker for that end came after it.
+    // Sent with Ctrl-X at an idle prompt, no marker came at all.
+    for shell_state in [ShellState::AtPrompt, ShellState::Running] {
+        for pasted in [false, true] {
+            let (mut s, mut w) = state_after_dispatching_cd(&[("echo waiting", "/tmp/start")]);
+            s.shell_kind = ShellKind::Fish;
+            s.shell_state = shell_state;
+            // Fish's raw mode sends keys straight to it, even when cmdq
+            // still believes the queued line is running.
+            s.auto_passthrough = true;
+            if pasted {
+                handle_paste("cd /tmp/next\n".into(), &mut s, &mut w);
+            } else {
+                for code in "cd /tmp/next"
+                    .chars()
+                    .map(KeyCode::Char)
+                    .chain([KeyCode::Enter])
+                {
+                    handle_key(KeyEvent::new(code, KeyModifiers::NONE), &mut s, &mut w);
+                }
+            }
+
+            s.shell_cwd = Some(PathBuf::from("/tmp/next"));
+            assert!(!handle_command_end(&mut s, Some(0), &mut w));
+            assert!(s.queue.paused);
+            assert_eq!(s.queue.len(), 1);
+            assert!(s.status.contains("Ctrl-X to run here"), "{}", s.status);
+        }
+    }
+}
+
+#[test]
+fn answering_a_queued_command_does_not_stop_items_from_following_it() {
+    let (mut s, mut w) = state_after_dispatching_cd(&[("echo waiting", "/tmp/start")]);
+    let (_, mut screen) = bash_state_and_screen();
+    handle_osc_event(osc133::Event::CommandStart, &mut s, &mut screen, &mut w).unwrap();
+    s.auto_passthrough = true;
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    handle_key(enter, &mut s, &mut w);
+
+    s.shell_cwd = Some(PathBuf::from("/tmp/next"));
+    assert!(handle_command_end(&mut s, Some(0), &mut w));
+    assert!(s.queue.is_empty());
+}
+
+/// Report that the shell ran one command and is now in `cwd`.
+fn shell_runs_a_command(s: &mut AppState, screen: &mut Screen, w: &mut Shell, cwd: &str) {
+    use osc133::Event;
+    for event in [
+        Event::CommandStart,
+        Event::CurrentDir(PathBuf::from(cwd)),
+        Event::CommandEnd { exit_code: Some(0) },
+        Event::PromptStart,
+    ] {
+        handle_osc_event(event, s, screen, w).unwrap();
+    }
+}
+
+/// An idle shell in /tmp/start with two commands queued from there.
+fn state_with_two_waiting_items() -> (AppState, Screen, Shell) {
+    let (mut s, screen) = bash_state_and_screen();
+    s.shell_kind = ShellKind::Zsh;
+    s.wait_for_bash_prompt = false;
+    s.shell_state = ShellState::AtPrompt;
+    s.shell_cwd = Some(PathBuf::from("/tmp/start"));
+    s.queue.set_origin_cwd("/tmp/start");
+    s.queue.push("cd /tmp/next", false);
+    s.queue.push("echo waiting", false);
+    s.queue_dirty = true;
+    (s, screen, Box::new(std::io::sink()))
+}
+
+#[test]
+fn cd_pasted_ahead_of_the_queue_still_pauses() {
+    let (mut s, mut screen, mut w) = state_with_two_waiting_items();
+    handle_paste("true\ncd /tmp/other\n".into(), &mut s, &mut w);
+    shell_runs_a_command(&mut s, &mut screen, &mut w, "/tmp/start");
+    assert_eq!(s.queue.len(), 1, "the first item was sent");
+
+    // The shell reads the pasted `cd` before the line the queue sent.
+    shell_runs_a_command(&mut s, &mut screen, &mut w, "/tmp/other");
+    assert!(s.queue.paused);
+    assert_eq!(s.queue.len(), 1);
+    assert!(s.status.contains("Ctrl-X to run here"), "{}", s.status);
+}
+
+/// Nobody knows whether the program read the line, even if it seemed to ask for
+/// one. A shell that has sat at its prompt since then has nothing left to read.
+#[test]
+fn a_line_typed_into_a_program_counts_as_unread_until_the_shell_is_idle() {
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    for idle in [false, true] {
+        let mut s = make_state();
+        let mut w: Shell = Box::new(std::io::sink());
+        s.shell_cwd = Some(PathBuf::from("/tmp/start"));
+        s.queue.set_origin_cwd("/tmp/start");
+        s.queue.push("echo first", false);
+        s.queue.push("echo waiting", false);
+        s.queue.paused = idle;
+        s.queue_dirty = true;
+        s.running_output_tail.feed(b"Port: ");
+        s.child_input_active = true;
+        handle_key(enter, &mut s, &mut w);
+        lifecycle::command_ended(&mut s, Some(0));
+        handle_command_end(&mut s, Some(0), &mut w);
+        if idle {
+            s.prompt_since = Some(Instant::now() - Duration::from_secs(5));
+            toggle_queue_pause(&mut s, &mut w);
+        }
+        assert_eq!(s.queue.len(), 1, "the first item was sent");
+
+        s.shell_cwd = Some(PathBuf::from("/tmp/next"));
+        handle_command_end(&mut s, Some(0), &mut w);
+        assert_eq!(s.queue.is_empty(), idle, "{}", s.status);
+        assert_eq!(s.queue.paused, !idle, "{}", s.status);
+    }
 }
 
 #[test]
