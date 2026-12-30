@@ -149,6 +149,9 @@ struct AppState {
     queue_predecessor_exit: Option<i32>,
     /// The shell reported a command end and has not started a prompt since.
     prompt_follows_command_end: bool,
+    /// Where the shell was when the queue sent the command that is running.
+    /// `None` for a command the user typed.
+    dispatched_from: Option<PathBuf>,
     last_esc_at: Option<Instant>,
     /// Persistent outcome, separate from transient confirmations.
     activity: Option<String>,
@@ -475,6 +478,7 @@ pub fn run_with_config_exit_status(cfg: AppConfig, config: Config) -> Result<u32
         last_exit_code: None,
         queue_predecessor_exit: None,
         prompt_follows_command_end: false,
+        dispatched_from: None,
         last_esc_at: None,
         activity: None,
         recovery: Vec::new(),

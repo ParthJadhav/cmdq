@@ -43,6 +43,9 @@ release must be 0.5.0 or later:
   prompt were empty.
 - Answers to `(y/n)` prompts, such as `overwrite b? (y/n [n])` from `cp -i` on
   macOS, reach the program. They used to be queued and later run as commands.
+- A queued `cd` takes the commands waiting behind it along, so `cd project` then
+  `npm install` runs unattended. The queue used to pause after the `cd`. It still
+  asks after a `cd` you type yourself, and for commands queued elsewhere.
 
 ### Changed
 

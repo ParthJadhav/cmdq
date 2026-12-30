@@ -255,6 +255,36 @@ impl Queue {
         })
     }
 
+    /// Move the items queued from `from`, and the queue itself, to `to`.
+    /// Merges the file first: a moved item would otherwise look edited here
+    /// and come back after another session removed it. On error nothing moves.
+    pub fn move_origin_cwd(
+        &mut self,
+        path: &Path,
+        from: &Path,
+        to: &Path,
+        known_items: &mut Vec<QueueItem>,
+        known_paused: &mut bool,
+    ) -> Result<SaveMerge> {
+        with_queue_file_lock(path, || {
+            let mut moved = self.clone();
+            let merge = moved.merge_disk_snapshot_unlocked(path, known_items, known_paused)?;
+            for origin in moved
+                .items
+                .iter_mut()
+                .map(|item| &mut item.origin_cwd)
+                .chain([&mut moved.origin_cwd])
+            {
+                if origin.as_deref() == Some(from) {
+                    *origin = Some(to.to_path_buf());
+                }
+            }
+            moved.save_snapshot_unlocked(path)?;
+            self.adopt(moved, known_items, known_paused);
+            Ok(merge)
+        })
+    }
+
     pub fn sync_from_disk(
         &mut self,
         path: &Path,

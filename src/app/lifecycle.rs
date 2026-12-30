@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use super::queue_sync::{
-    current_shell_cwd, dispatch_cwd_warning_for_item, resume_cwd_warning_for_current_shell,
-    save_queue_if_dirty,
+    current_shell_cwd, dispatch_cwd_warning_for_item, follow_dispatched_cd,
+    resume_cwd_warning_for_current_shell, save_queue_if_dirty,
 };
 use super::screen::Screen;
 use super::status::truncate_for_status;
@@ -94,6 +94,7 @@ pub(super) fn handle_osc_event(
         // The shell read a line but ran nothing, as for a syntax error, so
         // the queue no longer directly follows a command with a known result.
         state.queue_predecessor_exit = None;
+        state.dispatched_from = None;
     }
     match event {
         osc133::Event::PromptStart | osc133::Event::PromptEnd => {
@@ -239,6 +240,11 @@ pub(super) fn handle_command_end(
     // later must not treat it as its predecessor.
     let was_awaited = !state.queue.is_empty() || state.draft_pending();
     state.queue_predecessor_exit = exit_code.filter(|_| was_awaited);
+    if let Some(from) = state.dispatched_from.take()
+        && !follow_dispatched_cd(state, &from)
+    {
+        return false;
+    }
 
     if (recent_sigint || exit_code == Some(SIGINT_EXIT_CODE)) && !state.queue.is_empty() {
         state.queue.paused = true;
@@ -318,6 +324,7 @@ pub(super) fn dispatch_next_eligible(
                 return false;
             }
             state.queue_dirty = false;
+            state.dispatched_from = current_cwd;
             state.forget_resume_cwd_warning_if_empty();
             state.set_status_as(
                 crate::panel::StatusKind::Routine,

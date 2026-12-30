@@ -359,6 +359,65 @@ fn resume_runs_conditional_after_success_while_paused() {
     }
 }
 
+#[test]
+fn queued_cd_carries_the_waiting_commands_in_all_shells() {
+    for shell in ["bash", "zsh", "fish"] {
+        let Some(mut s) = Session::new(shell) else {
+            continue;
+        };
+        let queue = s.queue_path();
+        // Shells may report the resolved path of a symlinked temp folder.
+        let root = s.dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("project")).unwrap();
+        std::fs::create_dir(root.join("other")).unwrap();
+        let line = |path: &Path| format!("{}\n", path.display());
+
+        let hold = |s: &mut Session, name: &str| {
+            let gate = root.join(name);
+            s.command(&format!(
+                "sh -c 'until test -f \"{}\"; do sleep 0.02; done'",
+                gate.display()
+            ));
+            s.expect(b"\x1b]133;C;cmdq=1");
+            gate
+        };
+
+        // The held command and both queued ones have ended.
+        let settle = |s: &mut Session| {
+            for _ in 0..3 {
+                s.expect_prompt_after(b"\x1b]133;D;");
+            }
+            s.drain(Duration::from_millis(150));
+        };
+
+        let gate = hold(&mut s, "release-cd");
+        s.send(b"cd project\r");
+        s.send(b"pwd -P > ../moved\r");
+        s.expect_queue(&queue, |q| q.len() == 2);
+        std::fs::write(gate, b"").unwrap();
+        s.expect_file("moved", &line(&root.join("project")));
+        s.expect_queue(&queue, |q| !q.paused && q.is_empty());
+        settle(&mut s);
+
+        let gate = hold(&mut s, "release-failed-cd");
+        s.send(b"cd missing\r");
+        s.send(b"pwd -P > ../stayed\r");
+        s.expect_queue(&queue, |q| q.len() == 2);
+        std::fs::write(gate, b"").unwrap();
+        s.expect_file("stayed", &line(&root.join("project")));
+        s.expect_queue(&queue, |q| !q.paused && q.is_empty());
+        settle(&mut s);
+
+        // A `cd` typed at the prompt is the user's own, so the queue asks.
+        s.send(b"\x11pwd -P > ../asked\r\x11");
+        s.expect_queue(&queue, |q| q.len() == 1);
+        s.command("cd ../other");
+        s.expect(b"Ctrl-X to run here");
+        s.expect_queue(&queue, |q| q.paused && q.len() == 1);
+        assert!(!s.file("asked").exists(), "{shell}: ran after a manual cd");
+    }
+}
+
 fn queue_lifecycle(shell: &str) {
     let Some(mut s) = Session::new(shell) else {
         return;
