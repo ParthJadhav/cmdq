@@ -725,30 +725,35 @@ fn cd_pasted_ahead_of_the_queue_still_pauses() {
     assert!(s.status.contains("Ctrl-X to run here"), "{}", s.status);
 }
 
+/// Nobody knows whether the program read the line, even if it seemed to ask for
+/// one. A shell that has sat at its prompt since then has nothing left to read.
 #[test]
-fn queued_cd_carries_items_after_an_answered_prompt_or_an_idle_shell() {
+fn a_line_typed_into_a_program_counts_as_unread_until_the_shell_is_idle() {
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
     for idle in [false, true] {
-        let (mut s, mut screen, mut w) = state_with_two_waiting_items();
-        handle_osc_event(osc133::Event::CommandStart, &mut s, &mut screen, &mut w).unwrap();
+        let mut s = make_state();
+        let mut w: Shell = Box::new(std::io::sink());
+        s.shell_cwd = Some(PathBuf::from("/tmp/start"));
+        s.queue.set_origin_cwd("/tmp/start");
+        s.queue.push("echo first", false);
+        s.queue.push("echo waiting", false);
+        s.queue.paused = idle;
+        s.queue_dirty = true;
+        s.running_output_tail.feed(b"Port: ");
+        s.child_input_active = true;
+        handle_key(enter, &mut s, &mut w);
+        lifecycle::command_ended(&mut s, Some(0));
+        handle_command_end(&mut s, Some(0), &mut w);
         if idle {
-            // Nobody knows whether the program read this line, but a shell
-            // that has sat at its prompt since then has nothing left to read.
-            s.queue.paused = true;
-            s.manual_passthrough = true;
-            handle_key(enter, &mut s, &mut w);
-            shell_runs_a_command(&mut s, &mut screen, &mut w, "/tmp/start");
             s.prompt_since = Some(Instant::now() - Duration::from_secs(5));
             toggle_queue_pause(&mut s, &mut w);
-        } else {
-            s.running_output_tail.feed(b"Proceed? ");
-            handle_key(enter, &mut s, &mut w);
-            shell_runs_a_command(&mut s, &mut screen, &mut w, "/tmp/start");
         }
-        assert_eq!(s.queue.len(), 1, "the `cd` was sent");
+        assert_eq!(s.queue.len(), 1, "the first item was sent");
 
-        shell_runs_a_command(&mut s, &mut screen, &mut w, "/tmp/next");
-        assert!(s.queue.is_empty(), "idle: {idle}, {}", s.status);
+        s.shell_cwd = Some(PathBuf::from("/tmp/next"));
+        handle_command_end(&mut s, Some(0), &mut w);
+        assert_eq!(s.queue.is_empty(), idle, "{}", s.status);
+        assert_eq!(s.queue.paused, !idle, "{}", s.status);
     }
 }
 

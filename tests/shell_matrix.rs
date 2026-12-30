@@ -489,30 +489,41 @@ fn manual_cd_after_a_rejected_queued_line_pauses_in_zsh_and_fish() {
 }
 
 /// The running program never reads the line, so the shell runs it ahead of the
-/// command the queue sends next.
+/// command the queue sends next. That also goes for a program that seems to ask
+/// for input: cmdq only guesses that from its output.
 #[test]
 fn cd_typed_ahead_of_the_queue_pauses_in_all_shells() {
     for shell in ["bash", "zsh", "fish"] {
-        let Some(mut s) = Session::with_short_panel_delay(shell) else {
-            continue;
-        };
-        let queue = s.queue_path();
-        let gate = s.file("release");
-        std::fs::create_dir(s.file("other")).unwrap();
-        s.command(&format!(
-            "sh -c 'until test -f \"{}\"; do sleep 0.02; done'",
-            gate.display()
-        ));
-        s.expect(b"\x1b]133;C;cmdq=1");
-        s.drain(PANEL_WAIT);
-        s.send(b"\x1bOQcd other\r\x1bOQ"); // F2 before and after
-        s.send(b"echo first\r");
-        s.send(b"pwd > ../asked\r");
-        s.expect_queue(&queue, |q| q.len() == 2);
-        std::fs::write(gate, b"").unwrap();
-        s.expect(b"Ctrl-X to run here");
-        s.expect_queue(&queue, |q| q.paused && q.len() == 1);
-        assert!(!s.file("asked").exists(), "{shell}: ran after a manual cd");
+        for seems_to_ask in [false, true] {
+            let Some(mut s) = Session::with_short_panel_delay(shell) else {
+                continue;
+            };
+            let queue = s.queue_path();
+            std::fs::create_dir(s.file("other")).unwrap();
+            // "Port: " is split so that the echoed command does not match it.
+            s.command(
+                "sh -c 'until test -f ask; do sleep 0.02; done; printf \"Port%s\" \": \"; \
+                 until test -f release; do sleep 0.02; done'",
+            );
+            s.expect(b"\x1b]133;C;cmdq=1");
+            s.drain(PANEL_WAIT);
+            s.send(b"echo first\r");
+            s.send(b"pwd > ../asked\r");
+            s.expect_queue(&queue, |q| q.len() == 2);
+            if seems_to_ask {
+                std::fs::write(s.file("ask"), b"").unwrap();
+                s.expect(b"Port: ");
+                s.send(b"cd other\r");
+            } else {
+                s.send(b"\x1bOQcd other\r\x1bOQ"); // F2 before and after
+                std::fs::write(s.file("ask"), b"").unwrap();
+            }
+            s.drain(Duration::from_millis(100));
+            std::fs::write(s.file("release"), b"").unwrap();
+            s.expect(b"Ctrl-X to run here");
+            s.expect_queue(&queue, |q| q.paused && q.len() == 1);
+            assert!(!s.file("asked").exists(), "{shell}: ran after a manual cd");
+        }
     }
 }
 

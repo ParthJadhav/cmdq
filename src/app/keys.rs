@@ -552,13 +552,10 @@ fn note_typed_line(state: &mut AppState, bytes: &[u8], past_last_line: bool) {
         state.line_awaits_start = false;
     }
     forget_typed_ahead_if_idle(state);
-    // A program that shows a prompt reads one line. Any other may leave the
-    // line for the shell.
-    let answers_prompt = !state.manual_passthrough
-        && !state.child.alt_screen
-        && (state.child_input_active || state.running_output_tail.looks_like_input_prompt());
+    // A running program may leave the line for the shell, even one that seems
+    // to ask for input: that is only a guess from its output.
     let several_lines = has_line_break(bytes.trim_ascii_end());
-    if state.line_awaits_start || several_lines || !(at_prompt || answers_prompt) {
+    if state.line_awaits_start || several_lines || !at_prompt {
         state.typed_ahead = true;
     }
     state.line_awaits_start |= at_prompt;
