@@ -96,6 +96,7 @@ impl OutputTail {
             || lower.contains("passphrase")
             || lower.contains("(yes/no)")
             || lower.contains("[y/n]")
+            || lower.contains("(y/n")
             || lower.contains("press enter")
             || lower.contains("press return")
             || lower.contains("press any key")

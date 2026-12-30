@@ -41,6 +41,8 @@ release must be 0.5.0 or later:
 - Ctrl-X reaches the shell after history navigation or completion, so Up then
   Ctrl-X Ctrl-E edits the recalled command. It used to be absorbed as if the
   prompt were empty.
+- Answers to `(y/n)` prompts, such as `overwrite b? (y/n [n])` from `cp -i` on
+  macOS, reach the program. They used to be queued and later run as commands.
 
 ### Changed
 
