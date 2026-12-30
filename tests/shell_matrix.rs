@@ -480,6 +480,25 @@ fn direct_input(shell: &str) {
     s.expect_file("keys", "\x1bOA\x1b[15;2~");
 }
 
+#[test]
+fn bash_overwrite_prompt_receives_the_answer() {
+    let Some(mut s) = Session::with_short_panel_delay("bash") else {
+        return;
+    };
+    // The prompt of macOS `cp -i`, which reads its answer with echo on. It is
+    // split so that the echoed command line does not count as the prompt.
+    s.command(
+        "sh -c 'printf \"overwrite b? (y%s\" \"/n [n]) \"; read answer; echo $answer > answer'",
+    );
+    s.expect(b"overwrite b? (y/n [n]) ");
+    s.drain(PANEL_WAIT);
+    s.send(b"y\r");
+    s.expect_file("answer", "y\n");
+    s.expect_prompt_after(b"\x1b]133;D;0;cmdq=1");
+    let queue = cmdq::queue::Queue::load_or_default(&s.queue_path());
+    assert!(queue.is_empty(), "{:?}", queue.items());
+}
+
 fn real_programs(shell: &str) {
     let Some(mut s) = Session::with_short_panel_delay(shell) else {
         return;

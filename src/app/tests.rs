@@ -165,6 +165,23 @@ fn child_input_prompt_keeps_plain_keys_with_running_child() {
 }
 
 #[test]
+fn parenthesized_yes_no_prompts_are_child_input() {
+    for (output, is_prompt) in [
+        ("overwrite b? (y/n [n]) ", true),
+        ("Proceed (Y/n) ", true),
+        ("copied (3/10) ", false),
+    ] {
+        let mut s = make_state();
+        s.running_output_tail.feed(output.as_bytes());
+        assert_eq!(
+            s.running_output_tail.looks_like_input_prompt(),
+            is_prompt,
+            "{output:?}"
+        );
+    }
+}
+
+#[test]
 fn any_key_prompt_releases_after_one_key_answer() {
     let mut s = make_state();
     s.command_started_at = Some(Instant::now() - panel_delay() - Duration::from_millis(50));
