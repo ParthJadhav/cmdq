@@ -103,6 +103,7 @@ fn make_state() -> AppState {
         prompt_follows_command_end: false,
         dispatched_from: None,
         line_awaits_start: false,
+        output_since_line: false,
         typed_ahead: false,
         prompt_since: None,
         last_esc_at: None,

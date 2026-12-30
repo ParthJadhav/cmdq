@@ -418,6 +418,32 @@ fn queued_cd_carries_the_waiting_commands_in_all_shells() {
     }
 }
 
+/// The shell's editor takes the first Enter for a continuation line. Nothing
+/// was typed ahead, so the queue must still recognize its own `cd`.
+#[test]
+fn queued_cd_carries_commands_behind_a_two_line_command_in_all_shells() {
+    for shell in ["bash", "zsh", "fish"] {
+        let Some(mut s) = Session::new(shell) else {
+            continue;
+        };
+        let queue = s.queue_path();
+        let root = s.dir.path().canonicalize().unwrap();
+        let project = root.join("project");
+        std::fs::create_dir(&project).unwrap();
+
+        s.command("sh -c 'until test -f release; do sleep 0.02; done' \\");
+        s.drain(Duration::from_millis(300));
+        s.command("2>/dev/null");
+        s.expect(b"\x1b]133;C;cmdq=1");
+        s.send(b"cd project\r");
+        s.send(b"pwd -P > ../moved\r");
+        s.expect_queue(&queue, |q| q.len() == 2);
+        std::fs::write(root.join("release"), b"").unwrap();
+        s.expect_file("moved", &format!("{}\n", project.display()));
+        s.expect_queue(&queue, |q| !q.paused && q.is_empty());
+    }
+}
+
 /// Zsh only starts a new prompt after a syntax error. Fish reports nothing and
 /// keeps the line in its editor. Bash is left out: it can report the line as a
 /// failed command, and then the queue moves on before anyone types a `cd`.

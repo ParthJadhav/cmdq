@@ -63,6 +63,19 @@ impl<'a> ShellInput<'a> {
         let _ = self.writer.flush();
     }
 
+    /// Whether the shell took the last line without running it and is reading
+    /// more: a continuation line, a menu choice, or a line it rejected. It then
+    /// redraws and stays in its line editor, which reads the terminal raw. A
+    /// shell that has yet to read the line is still in cooked mode or silent.
+    pub(super) fn is_past_last_line(&self, state: &AppState) -> bool {
+        state.line_awaits_start
+            && state.output_since_line
+            && self
+                .screen
+                .as_deref()
+                .is_some_and(|screen| screen.pty.needs_direct_input())
+    }
+
     fn send_command(&mut self, command: &str, shell: ShellKind) -> io::Result<()> {
         let encoded = encode_queued_command(command, shell)?;
         if let Some(screen) = self.screen.as_deref_mut() {
@@ -83,6 +96,7 @@ pub(super) fn handle_osc_event(
     if !state.queue_supported {
         return Ok(());
     }
+    state.output_since_line = false;
     let bash_prompt_ready = state.wait_for_bash_prompt && matches!(event, osc133::Event::PromptEnd);
     let event = if bash_prompt_ready {
         let Some(exit_code) = state.pending_bash_exit.take() else {
@@ -329,6 +343,9 @@ pub(super) fn dispatch_next_eligible(
     );
     match claim {
         Ok(queue::QueueClaim::Claimed(item)) => {
+            if shell.is_past_last_line(state) {
+                state.line_awaits_start = false;
+            }
             if let Err(e) = shell.send_command(&item.command, state.shell_kind) {
                 let rollback = state.queue.restore_claimed_front(
                     &queue_path,
@@ -350,6 +367,7 @@ pub(super) fn dispatch_next_eligible(
             let is_next = !state.typed_ahead && !state.line_awaits_start;
             state.dispatched_from = current_cwd.filter(|_| is_next);
             state.line_awaits_start = true;
+            state.output_since_line = false;
             state.forget_resume_cwd_warning_if_empty();
             state.set_status_as(
                 crate::panel::StatusKind::Routine,

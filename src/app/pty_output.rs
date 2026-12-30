@@ -135,6 +135,7 @@ impl OutputSniffer {
         if bytes.is_empty() {
             return Ok(());
         }
+        state.output_since_line = true;
         screen.begin_shell_output()?;
         let mut write_pos = 0usize;
         let mut osc_events = self.osc.feed_with_offsets(&bytes).into_iter().peekable();

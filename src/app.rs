@@ -155,6 +155,9 @@ struct AppState {
     /// A line was sent to the shell, by the user or the queue, and the shell
     /// has not reported reading it.
     line_awaits_start: bool,
+    /// The shell has written something since that line, or since its last
+    /// marker if that came later.
+    output_since_line: bool,
     /// The user sent a line that the shell may only read later, ahead of the
     /// next one the queue sends.
     typed_ahead: bool,
@@ -488,6 +491,7 @@ pub fn run_with_config_exit_status(cfg: AppConfig, config: Config) -> Result<u32
         prompt_follows_command_end: false,
         dispatched_from: None,
         line_awaits_start: false,
+        output_since_line: false,
         typed_ahead: false,
         prompt_since: None,
         last_esc_at: None,
