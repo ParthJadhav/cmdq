@@ -418,11 +418,12 @@ fn queued_cd_carries_the_waiting_commands_in_all_shells() {
     }
 }
 
-/// Bash and Zsh start a new prompt after a syntax error. Fish reports nothing
-/// and keeps the line in its editor.
+/// Zsh only starts a new prompt after a syntax error. Fish reports nothing and
+/// keeps the line in its editor. Bash is left out: it can report the line as a
+/// failed command, and then the queue moves on before anyone types a `cd`.
 #[test]
-fn manual_cd_after_a_rejected_queued_line_pauses_in_all_shells() {
-    for shell in ["bash", "zsh", "fish"] {
+fn manual_cd_after_a_rejected_queued_line_pauses_in_zsh_and_fish() {
+    for shell in ["zsh", "fish"] {
         // The rejected line is sent when a command ends, or by Ctrl-X at an
         // idle prompt.
         for idle in [false, true] {
