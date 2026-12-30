@@ -152,6 +152,8 @@ struct AppState {
     /// Where the shell was when the queue sent the command that is running.
     /// `None` for a command the user typed.
     dispatched_from: Option<PathBuf>,
+    /// The shell has not reported that the command the queue sent started.
+    dispatch_awaits_start: bool,
     last_esc_at: Option<Instant>,
     /// Persistent outcome, separate from transient confirmations.
     activity: Option<String>,
@@ -479,6 +481,7 @@ pub fn run_with_config_exit_status(cfg: AppConfig, config: Config) -> Result<u32
         queue_predecessor_exit: None,
         prompt_follows_command_end: false,
         dispatched_from: None,
+        dispatch_awaits_start: false,
         last_esc_at: None,
         activity: None,
         recovery: Vec::new(),

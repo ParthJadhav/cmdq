@@ -114,6 +114,7 @@ pub(super) fn handle_osc_event(
             // mode as the child requesting direct input and route the next
             // queued keystrokes to the shell instead of the panel.
             mark_command_started(state);
+            state.dispatch_awaits_start = false;
         }
         osc133::Event::CommandEnd { exit_code } => {
             // Bash's deferred end is handled after its prompt has started.
@@ -325,6 +326,7 @@ pub(super) fn dispatch_next_eligible(
             }
             state.queue_dirty = false;
             state.dispatched_from = current_cwd;
+            state.dispatch_awaits_start = true;
             state.forget_resume_cwd_warning_if_empty();
             state.set_status_as(
                 crate::panel::StatusKind::Routine,

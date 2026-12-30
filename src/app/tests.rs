@@ -102,6 +102,7 @@ fn make_state() -> AppState {
         queue_predecessor_exit: None,
         prompt_follows_command_end: false,
         dispatched_from: None,
+        dispatch_awaits_start: false,
         last_esc_at: None,
         activity: None,
         recovery: Vec::new(),
@@ -592,6 +593,54 @@ fn cd_after_a_rejected_queued_line_still_pauses() {
     assert!(!handle_command_end(&mut s, Some(0), &mut w));
     assert!(s.queue.paused);
     assert!(s.status.contains("Ctrl-X to run here"), "{}", s.status);
+}
+
+/// Fish stays in its line editor after a syntax error: no marker follows.
+#[test]
+fn cd_after_a_queued_line_fish_rejected_silently_still_pauses() {
+    // Sent as a command ended, the prompt marker for that end came after it.
+    // Sent with Ctrl-X at an idle prompt, no marker came at all.
+    for shell_state in [ShellState::AtPrompt, ShellState::Running] {
+        for pasted in [false, true] {
+            let (mut s, mut w) = state_after_dispatching_cd(&[("echo waiting", "/tmp/start")]);
+            s.shell_kind = ShellKind::Fish;
+            s.shell_state = shell_state;
+            // Fish's raw mode sends keys straight to it, even when cmdq
+            // still believes the queued line is running.
+            s.auto_passthrough = true;
+            if pasted {
+                handle_paste("cd /tmp/next\n".into(), &mut s, &mut w);
+            } else {
+                for code in "cd /tmp/next"
+                    .chars()
+                    .map(KeyCode::Char)
+                    .chain([KeyCode::Enter])
+                {
+                    handle_key(KeyEvent::new(code, KeyModifiers::NONE), &mut s, &mut w);
+                }
+            }
+
+            s.shell_cwd = Some(PathBuf::from("/tmp/next"));
+            assert!(!handle_command_end(&mut s, Some(0), &mut w));
+            assert!(s.queue.paused);
+            assert_eq!(s.queue.len(), 1);
+            assert!(s.status.contains("Ctrl-X to run here"), "{}", s.status);
+        }
+    }
+}
+
+#[test]
+fn answering_a_queued_command_does_not_stop_items_from_following_it() {
+    let (mut s, mut w) = state_after_dispatching_cd(&[("echo waiting", "/tmp/start")]);
+    let (_, mut screen) = bash_state_and_screen();
+    handle_osc_event(osc133::Event::CommandStart, &mut s, &mut screen, &mut w).unwrap();
+    s.auto_passthrough = true;
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    handle_key(enter, &mut s, &mut w);
+
+    s.shell_cwd = Some(PathBuf::from("/tmp/next"));
+    assert!(handle_command_end(&mut s, Some(0), &mut w));
+    assert!(s.queue.is_empty());
 }
 
 #[test]

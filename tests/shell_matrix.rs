@@ -418,6 +418,49 @@ fn queued_cd_carries_the_waiting_commands_in_all_shells() {
     }
 }
 
+/// Bash and Zsh start a new prompt after a syntax error. Fish reports nothing
+/// and keeps the line in its editor.
+#[test]
+fn manual_cd_after_a_rejected_queued_line_pauses_in_all_shells() {
+    for shell in ["bash", "zsh", "fish"] {
+        // The rejected line is sent when a command ends, or by Ctrl-X at an
+        // idle prompt.
+        for idle in [false, true] {
+            let Some(mut s) = Session::new(shell) else {
+                continue;
+            };
+            let queue = s.queue_path();
+            std::fs::create_dir(s.file("other")).unwrap();
+            let gate = s.file("release");
+            if idle {
+                s.send(b"\x11");
+            } else {
+                s.command(&format!(
+                    "sh -c 'until test -f \"{}\"; do sleep 0.02; done'",
+                    gate.display()
+                ));
+                s.expect(b"\x1b]133;C;cmdq=1");
+            }
+            s.send(b"echo )\r");
+            s.send(b"pwd > ../asked\r");
+            s.expect_queue(&queue, |q| q.len() == 2);
+            if idle {
+                s.send(b"\x18");
+            } else {
+                std::fs::write(gate, b"").unwrap();
+            }
+            s.expect_queue(&queue, |q| !q.paused && q.len() == 1);
+            // Let the shell print its error, which differs between versions.
+            s.drain(Duration::from_millis(500));
+
+            s.command("\x15cd other");
+            s.expect(b"Ctrl-X to run here");
+            s.expect_queue(&queue, |q| q.paused && q.len() == 1);
+            assert!(!s.file("asked").exists(), "{shell}: ran after a manual cd");
+        }
+    }
+}
+
 fn queue_lifecycle(shell: &str) {
     let Some(mut s) = Session::new(shell) else {
         return;

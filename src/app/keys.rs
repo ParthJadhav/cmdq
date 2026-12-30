@@ -284,7 +284,7 @@ pub(super) fn handle_key(
             shell.send(&bytes);
         }
         if key.code == KeyCode::Enter || has_line_break(&bytes) {
-            forget_queue_predecessor_at_prompt(state);
+            forget_queue_command_before_typed_line(state);
         }
         if (was_child_input || was_any_key_prompt)
             && (matches!(key.code, KeyCode::Enter)
@@ -499,7 +499,7 @@ pub(super) fn handle_paste(text: String, state: &mut AppState, shell: &mut Shell
         } else {
             shell.send(text.as_bytes());
             if has_line_break(text.as_bytes()) {
-                forget_queue_predecessor_at_prompt(state);
+                forget_queue_command_before_typed_line(state);
             }
         }
         if state.child_input_active && (text.contains('\n') || text.contains('\r')) {
@@ -529,9 +529,15 @@ fn has_line_break(bytes: &[u8]) -> bool {
 /// unknown status until a command-end marker arrives. Other keys can submit a
 /// line too; the next prompt marker covers those, but a slow prompt must not
 /// leave the old status usable after Enter.
-fn forget_queue_predecessor_at_prompt(state: &mut AppState) {
+///
+/// If a line the queue sent has not started by now, the shell rejected it. Fish
+/// reports nothing for that, so a `cd` typed next would pass for the queue's.
+fn forget_queue_command_before_typed_line(state: &mut AppState) {
     if state.shell_state == ShellState::AtPrompt {
         state.queue_predecessor_exit = None;
+    }
+    if state.dispatch_awaits_start {
+        state.dispatched_from = None;
     }
 }
 
