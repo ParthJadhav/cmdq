@@ -22,6 +22,10 @@ use crate::shell_integration::{ShellKind, encode_queued_command};
 const SIGINT_AUTO_PAUSE_WINDOW: Duration = Duration::from_secs(3);
 const SIGINT_EXIT_CODE: i32 = 130;
 
+/// A shell at its prompt for this long has read every line sent before. Prompt
+/// hooks can keep it from reading for a moment after it reports the prompt.
+const TYPED_AHEAD_SETTLE: Duration = Duration::from_secs(2);
+
 /// How long after a command starts its terminal mode is trusted: shells keep
 /// their line editor's raw mode for a moment while handing over the tty.
 const TTY_CHECK_SETTLE_DELAY: Duration = Duration::from_millis(100);
@@ -95,6 +99,7 @@ pub(super) fn handle_osc_event(
         // the queue no longer directly follows a command with a known result.
         state.queue_predecessor_exit = None;
         state.dispatched_from = None;
+        state.line_awaits_start = false;
     }
     match event {
         osc133::Event::PromptStart | osc133::Event::PromptEnd => {
@@ -103,6 +108,7 @@ pub(super) fn handle_osc_event(
             // or end for a line it rejects, just the next prompt.
             state.command_started_at = None;
             state.command_tty_check_after = None;
+            state.prompt_since = Some(Instant::now());
             state.prompt.new_prompt();
         }
         osc133::Event::CommandStart => {
@@ -114,7 +120,7 @@ pub(super) fn handle_osc_event(
             // mode as the child requesting direct input and route the next
             // queued keystrokes to the shell instead of the panel.
             mark_command_started(state);
-            state.dispatch_awaits_start = false;
+            state.line_awaits_start = false;
         }
         osc133::Event::CommandEnd { exit_code } => {
             // Bash's deferred end is handled after its prompt has started.
@@ -211,6 +217,7 @@ pub(super) fn mark_command_started(state: &mut AppState) {
 pub(super) fn command_ended(state: &mut AppState, exit_code: Option<i32>) -> ChildModes {
     let child = state.child;
     state.shell_state = ShellState::AtPrompt;
+    state.prompt_since = Some(Instant::now());
     state.command_started_at = None;
     state.last_exit_code = exit_code;
     reset_command_tracking(state);
@@ -223,6 +230,18 @@ fn reset_command_tracking(state: &mut AppState) {
     state.running_output_tail.clear();
     state.child_input_active = false;
     state.reset_child_modes();
+}
+
+/// An idle shell has nothing left to read, so what was typed ahead is done.
+pub(super) fn forget_typed_ahead_if_idle(state: &mut AppState) {
+    if state.shell_state == ShellState::AtPrompt
+        && !state.line_awaits_start
+        && state
+            .prompt_since
+            .is_some_and(|t| t.elapsed() >= TYPED_AHEAD_SETTLE)
+    {
+        state.typed_ahead = false;
+    }
 }
 
 /// Run the next queued command, unless the one that just ended was
@@ -325,8 +344,12 @@ pub(super) fn dispatch_next_eligible(
                 return false;
             }
             state.queue_dirty = false;
-            state.dispatched_from = current_cwd;
-            state.dispatch_awaits_start = true;
+            // The shell may read a line the user typed before this one, and
+            // the next start and end it reports would be that line's.
+            forget_typed_ahead_if_idle(state);
+            let is_next = !state.typed_ahead && !state.line_awaits_start;
+            state.dispatched_from = current_cwd.filter(|_| is_next);
+            state.line_awaits_start = true;
             state.forget_resume_cwd_warning_if_empty();
             state.set_status_as(
                 crate::panel::StatusKind::Routine,

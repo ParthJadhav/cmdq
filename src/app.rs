@@ -150,10 +150,16 @@ struct AppState {
     /// The shell reported a command end and has not started a prompt since.
     prompt_follows_command_end: bool,
     /// Where the shell was when the queue sent the command that is running.
-    /// `None` for a command the user typed.
+    /// `None` for a command the user typed, or when the two can't be told apart.
     dispatched_from: Option<PathBuf>,
-    /// The shell has not reported that the command the queue sent started.
-    dispatch_awaits_start: bool,
+    /// A line was sent to the shell, by the user or the queue, and the shell
+    /// has not reported reading it.
+    line_awaits_start: bool,
+    /// The user sent a line that the shell may only read later, ahead of the
+    /// next one the queue sends.
+    typed_ahead: bool,
+    /// When the shell last reported a command end or a prompt.
+    prompt_since: Option<Instant>,
     last_esc_at: Option<Instant>,
     /// Persistent outcome, separate from transient confirmations.
     activity: Option<String>,
@@ -481,7 +487,9 @@ pub fn run_with_config_exit_status(cfg: AppConfig, config: Config) -> Result<u32
         queue_predecessor_exit: None,
         prompt_follows_command_end: false,
         dispatched_from: None,
-        dispatch_awaits_start: false,
+        line_awaits_start: false,
+        typed_ahead: false,
+        prompt_since: None,
         last_esc_at: None,
         activity: None,
         recovery: Vec::new(),

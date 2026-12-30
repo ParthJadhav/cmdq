@@ -102,7 +102,9 @@ fn make_state() -> AppState {
         queue_predecessor_exit: None,
         prompt_follows_command_end: false,
         dispatched_from: None,
-        dispatch_awaits_start: false,
+        line_awaits_start: false,
+        typed_ahead: false,
+        prompt_since: None,
         last_esc_at: None,
         activity: None,
         recovery: Vec::new(),
@@ -679,6 +681,74 @@ fn answering_a_queued_command_does_not_stop_items_from_following_it() {
     s.shell_cwd = Some(PathBuf::from("/tmp/next"));
     assert!(handle_command_end(&mut s, Some(0), &mut w));
     assert!(s.queue.is_empty());
+}
+
+/// Report that the shell ran one command and is now in `cwd`.
+fn shell_runs_a_command(s: &mut AppState, screen: &mut Screen, w: &mut Shell, cwd: &str) {
+    use osc133::Event;
+    for event in [
+        Event::CommandStart,
+        Event::CurrentDir(PathBuf::from(cwd)),
+        Event::CommandEnd { exit_code: Some(0) },
+        Event::PromptStart,
+    ] {
+        handle_osc_event(event, s, screen, w).unwrap();
+    }
+}
+
+/// An idle shell in /tmp/start with two commands queued from there.
+fn state_with_two_waiting_items() -> (AppState, Screen, Shell) {
+    let (mut s, screen) = bash_state_and_screen();
+    s.shell_kind = ShellKind::Zsh;
+    s.wait_for_bash_prompt = false;
+    s.shell_state = ShellState::AtPrompt;
+    s.shell_cwd = Some(PathBuf::from("/tmp/start"));
+    s.queue.set_origin_cwd("/tmp/start");
+    s.queue.push("cd /tmp/next", false);
+    s.queue.push("echo waiting", false);
+    s.queue_dirty = true;
+    (s, screen, Box::new(std::io::sink()))
+}
+
+#[test]
+fn cd_pasted_ahead_of_the_queue_still_pauses() {
+    let (mut s, mut screen, mut w) = state_with_two_waiting_items();
+    handle_paste("true\ncd /tmp/other\n".into(), &mut s, &mut w);
+    shell_runs_a_command(&mut s, &mut screen, &mut w, "/tmp/start");
+    assert_eq!(s.queue.len(), 1, "the first item was sent");
+
+    // The shell reads the pasted `cd` before the line the queue sent.
+    shell_runs_a_command(&mut s, &mut screen, &mut w, "/tmp/other");
+    assert!(s.queue.paused);
+    assert_eq!(s.queue.len(), 1);
+    assert!(s.status.contains("Ctrl-X to run here"), "{}", s.status);
+}
+
+#[test]
+fn queued_cd_carries_items_after_an_answered_prompt_or_an_idle_shell() {
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    for idle in [false, true] {
+        let (mut s, mut screen, mut w) = state_with_two_waiting_items();
+        handle_osc_event(osc133::Event::CommandStart, &mut s, &mut screen, &mut w).unwrap();
+        if idle {
+            // Nobody knows whether the program read this line, but a shell
+            // that has sat at its prompt since then has nothing left to read.
+            s.queue.paused = true;
+            s.manual_passthrough = true;
+            handle_key(enter, &mut s, &mut w);
+            shell_runs_a_command(&mut s, &mut screen, &mut w, "/tmp/start");
+            s.prompt_since = Some(Instant::now() - Duration::from_secs(5));
+            toggle_queue_pause(&mut s, &mut w);
+        } else {
+            s.running_output_tail.feed(b"Proceed? ");
+            handle_key(enter, &mut s, &mut w);
+            shell_runs_a_command(&mut s, &mut screen, &mut w, "/tmp/start");
+        }
+        assert_eq!(s.queue.len(), 1, "the `cd` was sent");
+
+        shell_runs_a_command(&mut s, &mut screen, &mut w, "/tmp/next");
+        assert!(s.queue.is_empty(), "idle: {idle}, {}", s.status);
+    }
 }
 
 #[test]

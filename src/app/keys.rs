@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::key_encoding::encode_key_for_pty;
-use super::lifecycle::{ShellInput, dispatch_next_eligible, mark_command_started};
+use super::lifecycle::{
+    ShellInput, dispatch_next_eligible, forget_typed_ahead_if_idle, mark_command_started,
+};
 use super::queue_actions::{
     clear_queue, restore_removed_commands, toggle_queue_pause, withdraw_pending_clear,
 };
@@ -284,7 +286,7 @@ pub(super) fn handle_key(
             shell.send(&bytes);
         }
         if key.code == KeyCode::Enter || has_line_break(&bytes) {
-            forget_queue_command_before_typed_line(state);
+            note_typed_line(state, &bytes);
         }
         if (was_child_input || was_any_key_prompt)
             && (matches!(key.code, KeyCode::Enter)
@@ -499,7 +501,7 @@ pub(super) fn handle_paste(text: String, state: &mut AppState, shell: &mut Shell
         } else {
             shell.send(text.as_bytes());
             if has_line_break(text.as_bytes()) {
-                forget_queue_command_before_typed_line(state);
+                note_typed_line(state, text.as_bytes());
             }
         }
         if state.child_input_active && (text.contains('\n') || text.contains('\r')) {
@@ -532,13 +534,26 @@ fn has_line_break(bytes: &[u8]) -> bool {
 ///
 /// If a line the queue sent has not started by now, the shell rejected it. Fish
 /// reports nothing for that, so a `cd` typed next would pass for the queue's.
-fn forget_queue_command_before_typed_line(state: &mut AppState) {
-    if state.shell_state == ShellState::AtPrompt {
+/// So would one the shell reads later, just before a line the queue sends.
+fn note_typed_line(state: &mut AppState, bytes: &[u8]) {
+    let at_prompt = state.shell_state == ShellState::AtPrompt;
+    if at_prompt {
         state.queue_predecessor_exit = None;
     }
-    if state.dispatch_awaits_start {
+    if state.line_awaits_start {
         state.dispatched_from = None;
     }
+    forget_typed_ahead_if_idle(state);
+    // A program that shows a prompt reads one line. Any other may leave the
+    // line for the shell.
+    let answers_prompt = !state.manual_passthrough
+        && !state.child.alt_screen
+        && (state.child_input_active || state.running_output_tail.looks_like_input_prompt());
+    let several_lines = has_line_break(bytes.trim_ascii_end());
+    if state.line_awaits_start || several_lines || !(at_prompt || answers_prompt) {
+        state.typed_ahead = true;
+    }
+    state.line_awaits_start |= at_prompt;
 }
 
 fn normalize_queue_paste(text: &str) -> String {

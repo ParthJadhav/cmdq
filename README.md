@@ -139,7 +139,7 @@ links, and selection.
 
 - **Command not found:** add `~/.cargo/bin` to your shell's PATH or open a new terminal after installing.
 - **A program needs input:** press F2 while the panel is visible.
-- **Queue paused:** save/cancel any edit, then press Ctrl-X. Waiting commands follow a queued `cd`; after a `cd` you type yourself, the queue asks before running them in the new directory.
+- **Queue paused:** save/cancel any edit, then press Ctrl-X. Waiting commands follow a queued `cd`; after a `cd` you type yourself, or a line typed into a running program that it may not have read, the queue asks before running them in the new directory.
 - **Alt shortcuts on macOS:** configure your terminal's Option key to send Esc/Meta.
 - **After upgrading:** start a new cmdq session; existing sessions keep their loaded binary.
 

@@ -462,6 +462,34 @@ fn manual_cd_after_a_rejected_queued_line_pauses_in_zsh_and_fish() {
     }
 }
 
+/// The running program never reads the line, so the shell runs it ahead of the
+/// command the queue sends next.
+#[test]
+fn cd_typed_ahead_of_the_queue_pauses_in_all_shells() {
+    for shell in ["bash", "zsh", "fish"] {
+        let Some(mut s) = Session::with_short_panel_delay(shell) else {
+            continue;
+        };
+        let queue = s.queue_path();
+        let gate = s.file("release");
+        std::fs::create_dir(s.file("other")).unwrap();
+        s.command(&format!(
+            "sh -c 'until test -f \"{}\"; do sleep 0.02; done'",
+            gate.display()
+        ));
+        s.expect(b"\x1b]133;C;cmdq=1");
+        s.drain(PANEL_WAIT);
+        s.send(b"\x1bOQcd other\r\x1bOQ"); // F2 before and after
+        s.send(b"echo first\r");
+        s.send(b"pwd > ../asked\r");
+        s.expect_queue(&queue, |q| q.len() == 2);
+        std::fs::write(gate, b"").unwrap();
+        s.expect(b"Ctrl-X to run here");
+        s.expect_queue(&queue, |q| q.paused && q.len() == 1);
+        assert!(!s.file("asked").exists(), "{shell}: ran after a manual cd");
+    }
+}
+
 fn queue_lifecycle(shell: &str) {
     let Some(mut s) = Session::new(shell) else {
         return;
