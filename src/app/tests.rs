@@ -551,6 +551,44 @@ fn queued_cd_does_not_revive_items_removed_by_another_session() {
 }
 
 #[test]
+fn queued_cd_leaves_an_open_edit_on_its_item() {
+    // Another session removes the item before the edited one, or that item.
+    for (removed, expected) in [
+        (0, vec!["echo edited", "echo last"]),
+        (1, vec!["echo first", "echo edited", "echo last"]),
+    ] {
+        let (mut s, mut w) = state_after_dispatching_cd(&[
+            ("echo first", "/tmp/start"),
+            ("echo second", "/tmp/start"),
+            ("echo last", "/tmp/start"),
+        ]);
+        s.force_queue = true;
+        s.queue.paused = true;
+        s.queue_dirty = true;
+        save_queue_if_dirty(&mut s);
+        s.editor.load_for_edit(1, "echo edited", false);
+        let mut other = Queue::load_or_default(&s.queue_path);
+        other.remove(other.items()[removed].id);
+        other.save(&s.queue_path).unwrap();
+
+        s.shell_cwd = Some(PathBuf::from("/tmp/next"));
+        assert!(!handle_command_end(&mut s, Some(0), &mut w));
+        save_queue_if_dirty(&mut s);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        handle_key(enter, &mut s, &mut w);
+        save_queue_if_dirty(&mut s);
+
+        let saved = Queue::load_or_default(&s.queue_path);
+        let mut commands: Vec<_> = saved.items().iter().map(|it| &*it.command).collect();
+        commands.sort_by_key(|command| expected.iter().position(|it| it == command));
+        assert_eq!(commands, expected);
+        for item in saved.items() {
+            assert_eq!(item.origin_cwd.as_deref(), Some(Path::new("/tmp/next")));
+        }
+    }
+}
+
+#[test]
 fn queued_cd_pauses_when_the_move_cannot_be_saved() {
     let (mut s, mut w) = state_after_dispatching_cd(&[("echo waiting", "/tmp/start")]);
     let saved_path = s.queue_path.clone();

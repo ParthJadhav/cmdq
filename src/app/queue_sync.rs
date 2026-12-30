@@ -167,23 +167,24 @@ pub(super) fn follow_dispatched_cd(state: &mut AppState, from: &Path) -> bool {
         return true;
     }
     let queue_path = state.queue_path.clone();
-    match state.queue.move_origin_cwd(
-        &queue_path,
-        from,
-        &current,
-        &mut state.queue_known_items,
-        &mut state.queue_known_paused,
-    ) {
-        Ok(merge) => {
-            state.queue_dirty = false;
-            state.queue_external_change_pending = false;
-            state.queue_save_error = None;
-            apply_queue_merge_status(state, merge, None);
+    match state
+        .queue
+        .move_origin_cwd(&queue_path, from, &current, &mut state.queue_known_items)
+    {
+        Ok(()) => {
+            if !state.queue.paused {
+                // Merge other sessions' changes before the next dispatch. A
+                // paused queue leaves that to the regular sync, which waits
+                // for an open edit: the edit refers to its item by position.
+                state.queue_dirty = true;
+            }
             true
         }
         Err(e) => {
-            state.queue.paused = true;
-            state.queue_dirty = true;
+            if !state.queue.paused {
+                state.queue.paused = true;
+                state.queue_dirty = true;
+            }
             state.set_status(format!("queue sync failed; queue paused: {e}"));
             false
         }
